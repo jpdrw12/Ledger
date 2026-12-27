@@ -9,7 +9,7 @@ const CARD_WIDTH = 340;
 export const TOUR_STEPS = [
   // ── Basics ──
   { section: "Basics", tab: "months", title: "Welcome to your ledger", body: "This quick tour runs on a throwaway demo profile — your real data is untouched. The panel is movable and non-blocking, so scroll and click around freely. Exit anytime." },
-  { section: "Basics", tab: "months", target: "total", title: "Your consolidated total", body: "Always visible at the top: your money across every account that counts toward the total, carried forward month to month. The smaller line shows the same figure with unpaid bills added back." },
+  { section: "Basics", tab: "months", target: "total", title: "Your consolidated total", body: "Always visible at the top: your money across every account that counts toward the total, carried forward month to month. The smaller line shows what's left once your unpaid bills are paid." },
   { section: "Basics", tab: "months", target: "accounts-panel", title: "Your accounts", body: "Each account and its balance lives here. When the sidebar is collapsed these become small badges — hover one for its name and balance. Card accounts (kept out of the total) show a card icon." },
   { section: "Basics", tab: "months", target: "tabs", title: "Everything lives in tabs", body: "Months is day-to-day budgeting; the other tabs manage card spending, bill templates, savings goals, accounts, debts, and insights." },
 
@@ -18,7 +18,7 @@ export const TOUR_STEPS = [
   { section: "Inside a month", tab: "months", target: "copy-forward", title: "Copy a month forward", body: "This button copies a month's exact bill setup into the next one — handy when a month differs from your usual recurring bills." },
   { section: "Inside a month", tab: "months", target: "month-summary", openMonth: true, title: "The month at a glance", body: "When a month is open, this summary bar shows income, bills, outstanding (unpaid) bills, expenses, and your ending balance. The detail sits in the collapsible sections below." },
   { section: "Inside a month", tab: "months", target: "income", openMonth: true, title: "Log your income", body: "Each pay has an income amount and the account it lands in. Additions (bonuses, credits) go just below." },
-  { section: "Inside a month", tab: "months", target: "bill-paid", openMonth: true, title: "Pay your bills", body: "Check a bill off as you pay it. Unpaid bills still count against your balance and show up as 'Outstanding' so you always know what's still owed." },
+  { section: "Inside a month", tab: "months", target: "bill-paid", openMonth: true, title: "Pay your bills", body: "Check a bill off as you pay it. A bill only comes out of your balance once it's paid; until then it shows up as 'Outstanding', and 'after unpaid bills' tells you what you'd have left." },
   { section: "Inside a month", tab: "months", target: "add-expense", openMonth: true, title: "Record spending", body: "Log day-to-day expenses per pay — category, optional tag, account, and amount. You can also import a month's expenses from a CSV. These feed the Insights charts." },
   { section: "Inside a month", tab: "months", target: "transfers", openMonth: true, title: "Move money around", body: "Transfers move money between two accounts, or between two savings goals. (Account↔goal moves are Savings contributions.) Open a month's Savings, Debts, and Transfers sections to see them." },
 

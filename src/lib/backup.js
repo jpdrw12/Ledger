@@ -31,6 +31,13 @@ export async function importTextFile() {
   return invoke("read_text_file", { path });
 }
 
+// Same, for any number of files at once: an array of texts, or null.
+export async function importTextFiles() {
+  const paths = await open({ multiple: true, filters: [{ name: "CSV", extensions: ["csv"] }], title: "Choose CSV files to open" });
+  if (!paths?.length) return null;
+  return Promise.all(paths.map((path) => invoke("read_text_file", { path })));
+}
+
 export async function backupNow() {
   // Returns the created file name on success.
   return invoke("backup_now", { dbFile: activeProfileDb() });

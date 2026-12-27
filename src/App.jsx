@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { BookOpen, ListChecks, Receipt, PiggyBank, Wallet, Landmark, HardDrive, Save, RotateCcw, FolderSync, Trash2, ChevronDown, ChevronRight, ChevronLeft, Archive, TrendingUp, Settings, CreditCard, ShoppingCart, ShoppingBag, ChevronsLeft, ChevronsRight, FileText, GripVertical, Tag, Target, LineChart, FolderClosed, LayoutDashboard, Search, Layers, FileSpreadsheet } from "lucide-react";
+import { BookOpen, ListChecks, Receipt, PiggyBank, Wallet, Landmark, HardDrive, Save, RotateCcw, FolderSync, Trash2, ChevronDown, ChevronRight, ChevronLeft, Archive, TrendingUp, Settings, CreditCard, ShoppingCart, ShoppingBag, ChevronsLeft, ChevronsRight, FileText, GripVertical, Tag, Target, LineChart, FolderClosed, LayoutDashboard, Search, Layers, FileSpreadsheet, History } from "lucide-react";
 import * as db from "./lib/db.js";
+import { latestChangeId, lastUndoable, revert } from "./lib/history.js";
 import { computeLedger, computeGoalBalances, latestAccountBalances, nextMonthLabel, computeDueDate, dueDayForSlot, billStatus, allBudgetPaceAlerts, money, reconcileTabOrder, reconcileTabGroups } from "./lib/calc.js";
 import { backupNow, listBackups, listFolderBackups, restoreBackup, restoreFromFolder, mirrorBackup, pickBackupFolder, getMirrorFolder, setMirrorFolder, archiveMonth, listArchives, listArchiveContents, restoreFromArchive, deleteArchive, getRetention, setRetention } from "./lib/backup.js";
 import { css } from "./styles.js";
@@ -28,6 +29,7 @@ import BudgetingTab from "./components/BudgetingTab.jsx";
 import InvestmentsTab from "./components/InvestmentsTab.jsx";
 import BankImportTab from "./components/BankImportTab.jsx";
 import ReportTab from "./components/ReportTab.jsx";
+import HistoryTab from "./components/HistoryTab.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 
 // Injected by Vite's define from package.json (kept current by bump-version.sh).
@@ -58,6 +60,7 @@ const TAB_DEFS = [
   { id: "bankimport", label: "Bank Import", icon: FileSpreadsheet, dataTour: "tab-bankimport", group: "Planning" },
   { id: "insights", label: "Insights", icon: TrendingUp, dataTour: "tab-insights", group: "Insights & reports" },
   { id: "report", label: "Report", icon: FileText, dataTour: "tab-report", group: "Insights & reports" },
+  { id: "history", label: "History", icon: History, dataTour: "tab-history", group: "System" },
   { id: "backups", label: "Backups", icon: HardDrive, dataTour: "tab-backups", group: "System" },
   { id: "settings", label: "Settings", icon: Settings, group: "System" },
 ];
@@ -96,7 +99,8 @@ const TAB_HELP = {
   consolidatedspending: { title: "Consolidated Spending", body: "A read-only combined view of Expense, Card Spending, and Debt Spending — every category's total across all three, with a custom date range. Add or edit an actual entry in whichever of those tabs it belongs to." },
   budgeting: { title: "Budgeting & Planning", body: "Every monthly budget target in one place — expense categories, card spending, and debt spending — compared against your most recent month, with recent-average and trend context, a multi-month planning grid, goal auto-contributions, what-if scenarios, and a pace-alert banner if you're trending over this month." },
   investments: { title: "Investments", body: "Record each investment account's value at the start of a month — growth since the last one is computed for you. Log dividend payments per month below. The running total adds a second line to the Report's Net worth chart." },
-  bankimport: { title: "Bank Import", body: "Convert an exported bank transaction report (EQ Bank Card, Capital One) into a CSV ready for Card Spending's or Debt Spending's \"Import CSV\" button — categories are suggested from your existing category names." },
+  bankimport: { title: "Bank Import", body: "Open files straight from EQ Bank or Capital One, check the categories, and export one CSV. Import that same file on Card Spending and Debt Spending; each takes its own rows. Categories you choose are remembered per merchant." },
+  history: { title: "History", body: "Every change to this ledger, newest first. Revert a single change, or go back to before it and undo everything since. A revert is recorded too, so you can undo that as well. Ctrl+Z steps back through changes made since you opened the app." },
   insights: { title: "Insights", body: "Net worth and a forecast projected from your income and recent spending. Spending by category moved to the Expenses tab." },
   expense: { title: "Expenses", body: "Spending by category, scoped to any custom date range — this is the same expense spending Months logs, minus card purchases (see Card Spending for those)." },
   report: { title: "Report", body: "Generate a single styled document covering a month range you pick — open it in any browser, or print it to PDF from there." },
@@ -1121,48 +1125,85 @@ export default function App() {
     const last = state.months[state.months.length - 1];
     const label = last ? nextMonthLabel(last.monthLabel) : "Month 1";
     const sequence = last ? last.sequence + 1 : 1;
-    const monthId = await db.addMonth({ monthLabel: label, sequence, defaultAccountId: state.accounts[0]?.id });
-    // Use auto_add bills as the default set for new months. Copy Forward (ArrowRightCircle)
-    // is the way to duplicate a specific month's exact bill setup.
-    const autoAddBills = state.bills.filter((b) => b.autoAdd);
-    for (const bill of autoAddBills) {
-      // A bill can target both pay slots — add an independent payment per slot.
-      const slots = [bill.addToSlot1 && 1, bill.addToSlot2 && 2].filter(Boolean);
-      for (const slot of slots) {
-        await db.addBillPayment(monthId, {
-          billId: bill.id,
-          amountPaid: bill.defaultAmount,
-          accountId: state.accounts[0]?.id,
-          dueDate: computeDueDate(label, dueDayForSlot(bill, slot)),
-          slot,
+    const monthId = await db.runAction(`Added month ${label}`, async () => {
+      const id = await db.addMonth({ monthLabel: label, sequence, defaultAccountId: state.accounts[0]?.id });
+      // Use auto_add bills as the default set for new months. Copy Forward (ArrowRightCircle)
+      // is the way to duplicate a specific month's exact bill setup.
+      const autoAddBills = state.bills.filter((b) => b.autoAdd);
+      for (const bill of autoAddBills) {
+        // A bill can target both pay slots — add an independent payment per slot.
+        const slots = [bill.addToSlot1 && 1, bill.addToSlot2 && 2].filter(Boolean);
+        for (const slot of slots) {
+          await db.addBillPayment(id, {
+            billId: bill.id,
+            amountPaid: bill.defaultAmount,
+            accountId: state.accounts[0]?.id,
+            dueDate: computeDueDate(label, dueDayForSlot(bill, slot)),
+            slot,
+          });
+        }
+      }
+      // Same idea for goals: a goal with an auto-contribute amount set gets a
+      // contribution logged automatically, from its chosen account (falling
+      // back to the first account, same as bill payments above, if the goal's
+      // own account was since deleted).
+      const autoContributeGoals = (state.goals || []).filter((g) => Number(g.autoContributeAmount) > 0);
+      for (const goal of autoContributeGoals) {
+        await db.addGoalContribution(id, {
+          goalId: goal.id,
+          amount: goal.autoContributeAmount,
+          accountId: goal.autoContributeAccountId || state.accounts[0]?.id,
+          kind: "contribution",
         });
       }
-    }
-    // Same idea for goals: a goal with an auto-contribute amount set gets a
-    // contribution logged automatically, from its chosen account (falling
-    // back to the first account, same as bill payments above, if the goal's
-    // own account was since deleted).
-    const autoContributeGoals = (state.goals || []).filter((g) => Number(g.autoContributeAmount) > 0);
-    for (const goal of autoContributeGoals) {
-      await db.addGoalContribution(monthId, {
-        goalId: goal.id,
-        amount: goal.autoContributeAmount,
-        accountId: goal.autoContributeAccountId || state.accounts[0]?.id,
-        kind: "contribution",
-      });
-    }
+      return id;
+    });
     await reload();
     setOpenMonth(monthId);
   }, [state, reload]);
 
-  // App-wide keyboard shortcuts. Ctrl/Cmd+Z fires the latest Undo anywhere;
-  // `/` and `n` are single-key and only act when not typing in a field.
+  // Ctrl+Z only reaches back to when this database was opened, so a stray
+  // keypress can't undo something from last week. Older changes are on the
+  // History tab. Cleared when a restore swaps the database underneath us.
+  const undoFloor = useRef(null);
+  useEffect(() => {
+    if (!state || undoFloor.current !== null) return;
+    undoFloor.current = Infinity; // until the real one is read
+    latestChangeId().then((id) => { undoFloor.current = id; }).catch(() => { undoFloor.current = null; });
+  }, [state]);
+  const undoing = useRef(false);
+  const undoLastChange = useCallback(async () => {
+    if (undoing.current || !Number.isFinite(undoFloor.current)) return;
+    undoing.current = true;
+    try {
+      const last = await lastUndoable(undoFloor.current);
+      if (!last) {
+        toast("Nothing to undo since you opened the app. Older changes are on the History tab.", "info");
+        return;
+      }
+      await revert({ batch: last.batch }, { label: `Undid: ${last.title}` });
+      toast(`Undid: ${last.title}`, "success");
+    } catch (e) {
+      toast(e?.message || String(e), "error");
+    } finally {
+      undoing.current = false;
+      await reload();
+    }
+  }, [toast, reload]);
+
+  // App-wide keyboard shortcuts. Ctrl/Cmd+Z fires the latest toast's Undo
+  // anywhere, else undoes the last change (unless typing, where it belongs to
+  // the text field); `/` and `n` are single-key and only act when not typing in a field.
   useEffect(() => {
     const onKey = (e) => {
       const el = e.target;
       const typing = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement || el?.isContentEditable;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === "z" || e.key === "Z")) {
         if (undoLast()) e.preventDefault();
+        else if (!typing) {
+          e.preventDefault();
+          undoLastChange();
+        }
         return;
       }
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1178,20 +1219,25 @@ export default function App() {
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [tab, undoLast, handleAddMonth]);
+  }, [tab, undoLast, undoLastChange, handleAddMonth]);
 
   const handleCopyForward = useCallback(async (month) => {
     const idx = state.months.findIndex((m) => m.id === month.id);
     const next = state.months[idx + 1];
     if (next) {
-      await db.clearBillPaymentsForMonth(next.id);
-      await cloneBillsInto(month.billPayments, next.id, next.monthLabel, state.bills);
+      await db.runAction(`Copied ${month.monthLabel}'s bills to ${next.monthLabel}`, async () => {
+        await db.clearBillPaymentsForMonth(next.id);
+        await cloneBillsInto(month.billPayments, next.id, next.monthLabel, state.bills);
+      });
       await reload();
       setOpenMonth(next.id);
     } else {
       const label = nextMonthLabel(month.monthLabel);
-      const monthId = await db.addMonth({ monthLabel: label, sequence: month.sequence + 1, defaultAccountId: state.accounts[0]?.id });
-      await cloneBillsInto(month.billPayments, monthId, label, state.bills);
+      const monthId = await db.runAction(`Copied ${month.monthLabel}'s bills to a new month, ${label}`, async () => {
+        const id = await db.addMonth({ monthLabel: label, sequence: month.sequence + 1, defaultAccountId: state.accounts[0]?.id });
+        await cloneBillsInto(month.billPayments, id, label, state.bills);
+        return id;
+      });
       await reload();
       setOpenMonth(monthId);
     }
@@ -1277,6 +1323,7 @@ export default function App() {
       // the snapshot is copied over it, then reopen and reload in place — no
       // app restart needed. Restore from the chosen folder when one is set.
       await db.closeDb();
+      undoFloor.current = null;
       if (mirrorFolder) await restoreFromFolder(mirrorFolder, fileName);
       else await restoreBackup(fileName);
       await reload();
@@ -1301,6 +1348,7 @@ export default function App() {
     if (!(await confirm(`Restore "${fileName}" from the archive? This replaces your current data.`, { danger: true, confirmLabel: "Restore" }))) return;
     try {
       await db.closeDb();
+      undoFloor.current = null;
       await restoreFromArchive(mirrorFolder, zipName, fileName);
       await reload();
       setBackupMsg(`Restored ${fileName} from archive.`);
@@ -1342,10 +1390,10 @@ export default function App() {
     () => (state ? state.accounts.filter((a) => !a.excludeFromTotal).reduce((s, a) => s + (balances[a.id] || 0), 0) : 0),
     [state, balances]
   );
-  // Unpaid bills reduce the carried balance (computeLedger deducts all bills,
-  // paid or not). Adding a given account's unpaid total back gives its balance
-  // "excl. unpaid bills" — the money still actually sitting there. Summed across
-  // all months, since an unpaid bill in any month flows into the latest balance.
+  // Balances are what's actually in each account: an unpaid bill doesn't
+  // reduce them (see computeLedger). Subtracting an account's unpaid total
+  // gives what's left once everything outstanding is paid. Summed across all
+  // months, since a bill can still be outstanding from an earlier one.
   const unpaidByAccount = useMemo(() => {
     const out = {};
     if (!state) return out;
@@ -1357,8 +1405,8 @@ export default function App() {
     );
     return out;
   }, [state]);
-  const consolidatedExclUnpaid = useMemo(
-    () => (state ? state.accounts.filter((a) => !a.excludeFromTotal).reduce((s, a) => s + (balances[a.id] || 0) + (unpaidByAccount[a.id] || 0), 0) : 0),
+  const consolidatedAfterUnpaid = useMemo(
+    () => (state ? state.accounts.filter((a) => !a.excludeFromTotal).reduce((s, a) => s + (balances[a.id] || 0) - (unpaidByAccount[a.id] || 0), 0) : 0),
     [state, balances, unpaidByAccount]
   );
   const { overdue, dueSoon } = useMemo(() => {
@@ -1727,9 +1775,9 @@ export default function App() {
         <div className="sidebar-balances" data-tour="accounts-panel">
           {state.accounts.map((a) => {
             const bal = balances[a.id] || 0;
-            const exclUnpaid = bal + (unpaidByAccount[a.id] || 0);
+            const afterUnpaid = bal - (unpaidByAccount[a.id] || 0);
             const hasUnpaid = unpaidByAccount[a.id] > 0;
-            const tip = `${a.name} — ${money(bal)}${hasUnpaid ? ` (excl. unpaid ${money(exclUnpaid)})` : ""}${a.excludeFromTotal ? " · not in total" : ""}`;
+            const tip = `${a.name} — ${money(bal)}${hasUnpaid ? ` (after unpaid bills ${money(afterUnpaid)})` : ""}${a.excludeFromTotal ? " · not in total" : ""}`;
             return (
               <div className="sb-balance" key={a.id} data-tip={tip}>
                 <span className={`sb-badge ${a.excludeFromTotal ? "card" : ""}`}>
@@ -1738,7 +1786,7 @@ export default function App() {
                 <span className="sb-balance-body">
                   <span className="sb-balance-name">{a.name}{a.excludeFromTotal && <span className="excluded-tag">not in total</span>}</span>
                   <span className={`sb-balance-amt mono ${bal < 0 ? "deficit" : "surplus"}`}>{money(bal)}</span>
-                  {hasUnpaid && <span className="sb-balance-excl">excl. unpaid {money(exclUnpaid)}</span>}
+                  {hasUnpaid && <span className="sb-balance-excl">after unpaid {money(afterUnpaid)}</span>}
                 </span>
               </div>
             );
@@ -1783,13 +1831,13 @@ export default function App() {
             </header>
             <div className="balance-strip" data-tour="accounts-panel">
               {state.accounts.map((a) => {
-                const exclUnpaid = (balances[a.id] || 0) + (unpaidByAccount[a.id] || 0);
+                const afterUnpaid = (balances[a.id] || 0) - (unpaidByAccount[a.id] || 0);
                 return (
                   <div className="balance-chip" key={a.id}>
                     <span className="balance-chip-label">{a.name}{a.excludeFromTotal && <span className="excluded-tag">not in total</span>}</span>
                     <span className={`amount ${balances[a.id] < 0 ? "deficit" : "surplus"}`}>{money(balances[a.id])}</span>
                     {unpaidByAccount[a.id] > 0 && (
-                      <span className="balance-chip-excl">excl. unpaid bills <span className={`mono ${exclUnpaid < 0 ? "deficit" : "surplus"}`}>{money(exclUnpaid)}</span></span>
+                      <span className="balance-chip-excl">after unpaid bills <span className={`mono ${afterUnpaid < 0 ? "deficit" : "surplus"}`}>{money(afterUnpaid)}</span></span>
                     )}
                   </div>
                 );
@@ -1797,8 +1845,8 @@ export default function App() {
               <div className="balance-chip consolidated" data-tour="total">
                 <span className="balance-chip-label">Consolidated</span>
                 <span className={`amount ${consolidated < 0 ? "deficit" : "surplus"}`}>{money(consolidated)}</span>
-                {consolidatedExclUnpaid !== consolidated && (
-                  <span className="balance-chip-excl">excl. unpaid bills <span className={`mono ${consolidatedExclUnpaid < 0 ? "deficit" : "surplus"}`}>{money(consolidatedExclUnpaid)}</span></span>
+                {consolidatedAfterUnpaid !== consolidated && (
+                  <span className="balance-chip-excl">after unpaid bills <span className={`mono ${consolidatedAfterUnpaid < 0 ? "deficit" : "surplus"}`}>{money(consolidatedAfterUnpaid)}</span></span>
                 )}
               </div>
             </div>
@@ -1811,8 +1859,8 @@ export default function App() {
             <div className="topbar-total" data-tour="total">
               <span className="topbar-total-label">Consolidated</span>
               <span className={`topbar-total-amt ${consolidated < 0 ? "deficit" : "surplus"}`}>{money(consolidated)}</span>
-              {consolidatedExclUnpaid !== consolidated && (
-                <span className="topbar-total-excl">excl. unpaid bills {money(consolidatedExclUnpaid)}</span>
+              {consolidatedAfterUnpaid !== consolidated && (
+                <span className="topbar-total-excl">after unpaid bills {money(consolidatedAfterUnpaid)}</span>
               )}
             </div>
             <div className="topbar-status">
@@ -1931,6 +1979,7 @@ export default function App() {
       {tab === "bankimport" && <BankImportTab state={state} existingCategories={existingCategories} />}
       {tab === "insights" && <InsightsTab state={state} ledger={ledger} />}
       {tab === "report" && <ReportTab state={state} ledger={ledger} theme={theme} accent={accent} appVersion={APP_VERSION} />}
+      {tab === "history" && <HistoryTab state={state} onChanged={reload} />}
       {tab === "settings" && (
         <SettingsTab
           theme={theme}

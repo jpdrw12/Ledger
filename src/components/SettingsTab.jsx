@@ -3,7 +3,7 @@ import { FolderSync, Trash2, Archive, Sun, Moon, Monitor, Users, Plus, Download,
 
 const SHORTCUTS = [
   { keys: ["Ctrl", "K"], desc: "Jump to any tab (type to search)" },
-  { keys: ["Ctrl", "Z"], desc: "Undo the last delete" },
+  { keys: ["Ctrl", "Z"], desc: "Undo the last change (press again to go further back)" },
   { keys: ["/"], desc: "Jump to the Months search" },
   { keys: ["N"], desc: "Add a new month (on the Months tab)" },
   { keys: ["Enter"], desc: "Commit the field you're editing" },

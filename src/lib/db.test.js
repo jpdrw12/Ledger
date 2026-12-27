@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { makeTestDb } from "./testdb.js";
+import { getChangeLog, revert } from "./history.js";
 import {
   __setTestDb,
   addMonthDebtPayment,
@@ -10,21 +11,17 @@ import {
   deleteDebtHistoryEntry,
   loadFullState,
   deleteMonth,
-  restoreMonth,
   upsertGoal,
   getGoals,
   reorderGoals,
   deleteGoal,
-  restoreGoal,
   reassignAccountReferences,
   deleteAccount,
-  restoreAccount,
   getTabActivity,
   upsertDebt,
   addDebtCharge,
   updateDebtCharge,
   deleteDebtCharge,
-  restoreDebtCharge,
   getDebtCharges,
   addExpense,
   upsertBill,
@@ -45,7 +42,6 @@ import {
   getInvestmentAccounts,
   upsertInvestmentAccount,
   deleteInvestmentAccount,
-  restoreInvestmentAccount,
   reorderInvestmentAccounts,
   getInvestmentValues,
   upsertInvestmentValue,
@@ -53,7 +49,6 @@ import {
   addDividend,
   updateDividend,
   deleteDividend,
-  restoreDividend,
   getCategoryGroupBudgets,
   upsertCategoryGroupBudget,
   deleteCategoryGroupBudget,
@@ -62,6 +57,13 @@ import {
   getDebtGroupBudgets,
   upsertDebtGroupBudget,
 } from "./db.js";
+
+// What Undo does: reverts the newest recorded action (or one further back,
+// counting the reverts since).
+async function undoLatest(back = 0) {
+  const batches = [...new Set((await getChangeLog()).map((r) => r.batch))];
+  return revert({ batch: batches[back] });
+}
 
 let adapter;
 const get = (sql, ...p) => adapter._raw.prepare(sql).get(...p);
@@ -195,10 +197,8 @@ describe("drag reordering", () => {
     expect((await getGoals()).map((g) => g.id)).toEqual([c, a, b, d]);
 
     // Delete + restore returns the goal to its old slot.
-    const goals = await getGoals();
-    const snapshot = goals.find((g) => g.id === a);
     await deleteGoal(a);
-    await restoreGoal(snapshot);
+    await undoLatest();
     expect((await getGoals()).map((g) => g.id)).toEqual([c, a, b, d]);
   });
 });
@@ -248,25 +248,25 @@ describe("undo restores", () => {
     await deleteMonth("m");
     expect((await loadFullState()).months).toHaveLength(0);
 
-    await restoreMonth(snapshot);
+    await undoLatest();
     const after = await loadFullState();
     expect(after.months.find((m) => m.id === "m")).toEqual(snapshot);
   });
 
-  it("restoreAccount re-inserts the account and moves reassigned rows back", async () => {
+  it("undoing an account delete and its reassignment moves the rows back", async () => {
     adapter._raw.exec(`
       INSERT INTO accounts (id, name, starting_balance) VALUES ('b', 'Second', 0);
       INSERT INTO expenses (id, month_id, slot, category, amount, account_id) VALUES ('e1', 'm', 1, 'Gas', 60, 'b');
       INSERT INTO expenses (id, month_id, slot, category, amount, account_id) VALUES ('e2', 'm', 1, 'Food', 30, 'a');
     `);
-    const account = { id: "b", name: "Second", startingBalance: 0, excludeFromTotal: false };
 
     const affected = await reassignAccountReferences("b", "a");
     expect(affected.expenses).toEqual(["e1"]);
     await deleteAccount("b");
     expect(get("SELECT account_id FROM expenses WHERE id='e1'").account_id).toBe("a");
 
-    await restoreAccount(account, affected);
+    await undoLatest();
+    await undoLatest(2);
     expect(get("SELECT name FROM accounts WHERE id='b'").name).toBe("Second");
     expect(get("SELECT account_id FROM expenses WHERE id='e1'").account_id).toBe("b");
     expect(get("SELECT account_id FROM expenses WHERE id='e2'").account_id).toBe("a"); // untouched
@@ -296,11 +296,10 @@ describe("debt spending charges", () => {
   it("deleteDebtCharge reverses the balance; restoreDebtCharge re-applies it", async () => {
     const id = await addDebtCharge("d", { monthLabel: "June 2026", category: "Dining", amount: 30 });
     expect(bal()).toBeCloseTo(1030, 5);
-    const snap = { id, debtId: "d", monthLabel: "June 2026", category: "Dining", amount: 30 };
     await deleteDebtCharge(id);
     expect(bal()).toBeCloseTo(1000, 5);
     expect(await getDebtCharges()).toHaveLength(0);
-    await restoreDebtCharge(snap);
+    await undoLatest();
     expect(bal()).toBeCloseTo(1030, 5);
     expect(await getDebtCharges()).toHaveLength(1);
   });
@@ -553,7 +552,7 @@ describe("investment accounts and values", () => {
     expect(await getInvestmentAccounts()).toEqual([]);
     expect(await getInvestmentValues()).toEqual([]);
 
-    await restoreInvestmentAccount(account, values);
+    await undoLatest();
     expect(await getInvestmentAccounts()).toEqual([account]);
     expect(await getInvestmentValues()).toEqual(values);
   });
@@ -582,12 +581,12 @@ describe("dividends", () => {
     expect(rows[0]).toMatchObject({ investmentAccountId: acctId, amount: 30, note: "VFV updated" });
   });
 
-  it("deleteDividend removes it, restoreDividend brings it back with the same id", async () => {
+  it("deleteDividend removes it, undo brings it back with the same id", async () => {
     const id = await addDividend("June 2026", { amount: 25, note: "VFV" });
     const [dividend] = await getDividends();
     await deleteDividend(id);
     expect(await getDividends()).toEqual([]);
-    await restoreDividend(dividend);
+    await undoLatest();
     expect(await getDividends()).toEqual([dividend]);
   });
 

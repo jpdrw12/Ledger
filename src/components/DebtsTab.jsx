@@ -137,12 +137,9 @@ function DebtsTab({ debts, debtHistory, months, onChanged, onPatch }) {
 
   const removeDebt = async (debt) => {
     if (!(await confirm(`Delete the debt "${debt.name}" and its payment history?`, { danger: true, confirmLabel: "Delete" }))) return;
-    // Snapshot the raw history rows so undo can restore them (delete cascades).
-    const history = (debtHistory || []).filter((h) => h.debt_id === debt.id);
     await undoableDelete({
       label: `Debt "${debt.name}"`,
       doDelete: () => db.deleteDebt(debt.id),
-      doRestore: () => db.restoreDebt(debt, history),
       onChanged, toast,
     });
   };

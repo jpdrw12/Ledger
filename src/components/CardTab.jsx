@@ -6,6 +6,7 @@ import { exportTextFile, importTextFile } from "../lib/backup.js";
 import { AccountSelect, MonthSection, Sparkline, ScrollPanel, parseNumberInput, Collapsible, GroupedCategoryList, MonthRangeFilter, useShowLimit, ShowLimitControl, DateInput } from "./Shared.jsx";
 import { useToast } from "./Toast.jsx";
 import { undoableDelete } from "../lib/undo.js";
+import { detectBankFormat, splitImportRows, dropAlreadyImported, importNotes } from "../lib/bankImport.js";
 
 // Dedicated view for spending on "exclude from total" (card) accounts, tracked
 // month by month. Card purchases are ordinary expenses whose account is a card
@@ -77,6 +78,26 @@ function CardTab({ state, onChanged }) {
     onChanged();
   };
 
+  // Reads a chosen CSV and keeps the rows meant for this tab. Returns null if
+  // there's nothing to import (having said why).
+  const readImportFile = async () => {
+    const text = await importTextFile();
+    if (text == null) return null;
+    if (detectBankFormat(text)) {
+      toast("That's the file straight from the bank. Open it on the Bank Import tab first, then import the CSV it saves.", "error");
+      return null;
+    }
+    const { mine, other } = splitImportRows(parseExpensesCsv(text), "card");
+    const accountOf = (r) => (r.account ? cardAccounts.find((a) => a.name.toLowerCase() === r.account.toLowerCase())?.id : cardAccounts[0].id);
+    const { fresh, already } = dropAlreadyImported(mine, "card", state, accountOf);
+    const passedOver = { already, other: other.length, otherTab: "Debt Spending" };
+    if (!fresh.length) {
+      toast(`Nothing to import. ${importNotes(passedOver) || "No expense rows found in that file."}`, "error");
+      return null;
+    }
+    return { rows: fresh, passedOver };
+  };
+
   // Shared by both import buttons: resolves each row's Account against card
   // accounts (defaulting to the first card when blank) and inserts it into
   // the given month. Returns how many imported and why any were skipped.
@@ -101,21 +122,13 @@ function CardTab({ state, onChanged }) {
 
   const importCardExpenses = async (monthId, monthLabel) => {
     try {
-      const text = await importTextFile();
-      if (text == null) return;
-      const rows = parseExpensesCsv(text);
-      if (!rows.length) {
-        toast("No expense rows found in that file.", "error");
-        return;
-      }
-      const { imported, failed } = await importRowsIntoMonth(rows, monthId);
+      const file = await readImportFile();
+      if (!file) return;
+      const { rows, passedOver } = file;
+      const { imported, failed } = await db.runAction(`Imported card expenses into ${monthLabel}`, () => importRowsIntoMonth(rows, monthId));
       onChanged();
       const summary = imported ? `Imported ${imported} card expense${imported === 1 ? "" : "s"} into ${monthLabel}.` : "Nothing imported.";
-      if (failed.length) {
-        toast(`${summary} ${failed.length} row${failed.length === 1 ? "" : "s"} skipped — first: ${failed[0]}`, imported ? "success" : "error");
-      } else {
-        toast(summary, "success");
-      }
+      toast(`${summary} ${importNotes({ ...passedOver, failed })}`.trim(), imported ? "success" : "error");
     } catch (e) {
       toast(`Import failed: ${e}`, "error");
     }
@@ -127,13 +140,9 @@ function CardTab({ state, onChanged }) {
   // single-month CSV that doesn't need a Month column at all.
   const importCardExpensesAcrossMonths = async () => {
     try {
-      const text = await importTextFile();
-      if (text == null) return;
-      const rows = parseExpensesCsv(text);
-      if (!rows.length) {
-        toast("No expense rows found in that file.", "error");
-        return;
-      }
+      const file = await readImportFile();
+      if (!file) return;
+      const { rows, passedOver } = file;
       let imported = 0;
       const failed = [];
       const byMonth = new Map();
@@ -152,18 +161,16 @@ function CardTab({ state, onChanged }) {
         if (!byMonth.has(resolved.monthId)) byMonth.set(resolved.monthId, []);
         byMonth.get(resolved.monthId).push(r);
       }
-      for (const [monthId, monthRows] of byMonth) {
-        const result = await importRowsIntoMonth(monthRows, monthId);
-        imported += result.imported;
-        failed.push(...result.failed);
-      }
+      await db.runAction("Imported card expenses", async () => {
+        for (const [monthId, monthRows] of byMonth) {
+          const result = await importRowsIntoMonth(monthRows, monthId);
+          imported += result.imported;
+          failed.push(...result.failed);
+        }
+      });
       onChanged();
       const summary = imported ? `Imported ${imported} card expense${imported === 1 ? "" : "s"} across ${byMonth.size} month${byMonth.size === 1 ? "" : "s"}.` : "Nothing imported.";
-      if (failed.length) {
-        toast(`${summary} ${failed.length} row${failed.length === 1 ? "" : "s"} skipped — first: ${failed[0]}`, imported ? "success" : "error");
-      } else {
-        toast(summary, "success");
-      }
+      toast(`${summary} ${importNotes({ ...passedOver, failed })}`.trim(), imported ? "success" : "error");
     } catch (e) {
       toast(`Import failed: ${e}`, "error");
     }
@@ -195,7 +202,6 @@ function CardTab({ state, onChanged }) {
     await undoableDelete({
       label: `Card expense "${e.category || "row"}"`,
       doDelete: () => db.deleteExpense(e.id),
-      doRestore: () => db.restoreExpense(monthId, e.slot || 1, e),
       onChanged, toast,
     });
   };

@@ -35,11 +35,9 @@ function InvestmentsTab({ state, onChanged }) {
   };
   const removeAccount = async (account) => {
     if (!(await confirm(`Delete the investment account "${account.name}"? Its recorded monthly values are removed too.`, { danger: true, confirmLabel: "Delete" }))) return;
-    const ownValues = values.filter((v) => v.investmentAccountId === account.id);
     await undoableDelete({
       label: `Investment account "${account.name}"`,
       doDelete: () => db.deleteInvestmentAccount(account.id),
-      doRestore: () => db.restoreInvestmentAccount(account, ownValues),
       onChanged, toast,
     });
   };
@@ -79,7 +77,6 @@ function InvestmentsTab({ state, onChanged }) {
     await undoableDelete({
       label: "Dividend entry",
       doDelete: () => db.deleteDividend(d.id),
-      doRestore: () => db.restoreDividend(d),
       onChanged, toast,
     });
   };

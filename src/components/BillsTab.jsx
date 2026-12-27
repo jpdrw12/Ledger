@@ -29,7 +29,6 @@ function BillsTab({ bills, onChanged, onPatch }) {
     await undoableDelete({
       label: `Bill template "${bill.name}"`,
       doDelete: () => db.deleteBill(bill.id),
-      doRestore: () => db.restoreBill(bill),
       onChanged, toast,
     });
   };

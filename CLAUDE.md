@@ -110,6 +110,21 @@ stay tied together with a consolidated total while still depleting the
 *correct* one individually. `computeLedger()` in `calc.js` is where
 that consolidation actually happens.
 
+**Change history (`0025`, `src/lib/history.js`).** Triggers on every data
+table write old/new rows as JSON to `change_log`; the History tab, Ctrl+Z and
+every delete's Undo revert from it. So:
+- Adding a column to a recorded table means dropping and recreating its three
+  `<table>_log_*` triggers in the same migration. A new table needs its own
+  three plus an entry in `TABLES` in `history.js`. Tests fail if either is missed.
+- A db function or UI flow that writes several rows wraps itself in
+  `db.runAction(label, fn)`, so it shows up (and reverts) as one change.
+- Don't use `REPLACE`/`UPDATE OR REPLACE` on these tables: the rows it drops
+  fire no delete trigger.
+
+**Unpaid bills don't reduce balances.** `computeLedger()` only deducts paid
+bills; use `afterBills`/`consolidatedAfterBills` for "what's left once
+everything is paid". `projectLedger()` marks its synthetic bills paid.
+
 New migrations: add a new `Migration` entry with an incremented
 `version` in `src-tauri/src/main.rs`, don't edit ANY shipped migration
 file after it has run against a real database — sqlx stores a SHA-384

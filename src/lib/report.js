@@ -545,7 +545,7 @@ export function buildReportHtml(state, ledger, { fromMonthId, toMonthId, theme =
     const l = ledger[m.id];
     if (!l) return;
     totalIncome += l.totalIncome + l.totalAdditions;
-    totalBills += l.totalBills;
+    totalBills += l.totalBills - l.totalBillsUnpaid;
     totalExpenses += l.totalExpensesPay1 + l.totalExpensesPay2;
     totalSavings += l.totalGoals;
     totalDebtPmts += l.totalDebtPayments;
@@ -559,7 +559,7 @@ export function buildReportHtml(state, ledger, { fromMonthId, toMonthId, theme =
     .map((m) => ({
       monthLabel: m.monthLabel,
       income: ledger[m.id].totalIncome + ledger[m.id].totalAdditions,
-      bills: ledger[m.id].totalBills,
+      bills: ledger[m.id].totalBills - ledger[m.id].totalBillsUnpaid,
       expenses: ledger[m.id].totalExpensesPay1 + ledger[m.id].totalExpensesPay2,
       savings: ledger[m.id].totalGoals,
       debt:

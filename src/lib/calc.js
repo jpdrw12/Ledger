@@ -3,6 +3,12 @@
 // to SQLite changed nothing here, which is the point of keeping
 // calculation logic separate from persistence.
 
+//
+// An unpaid bill is money that hasn't left the account yet, so it does NOT
+// reduce carryOut (nor, therefore, the next month's carryIn). It's reported
+// separately as `unpaid` / `afterBills` — what would be left once this
+// month's outstanding bills are paid. Ticking a bill paid moves its amount
+// into outflow of the month it belongs to, and later months follow.
 export function computeLedger(months, accounts) {
   const running = {};
   accounts.forEach((a) => (running[a.id] = Number(a.startingBalance) || 0));
@@ -12,9 +18,11 @@ export function computeLedger(months, accounts) {
     const carryIn = { ...running };
     const inflow = {};
     const outflow = {};
+    const unpaid = {};
     accounts.forEach((a) => {
       inflow[a.id] = 0;
       outflow[a.id] = 0;
+      unpaid[a.id] = 0;
     });
 
     if (inflow[m.pay1.incomeAccountId] !== undefined) inflow[m.pay1.incomeAccountId] += Number(m.pay1.income) || 0;
@@ -23,7 +31,8 @@ export function computeLedger(months, accounts) {
       if (inflow[a.accountId] !== undefined) inflow[a.accountId] += Number(a.amount) || 0;
     });
     m.billPayments.forEach((bp) => {
-      if (outflow[bp.accountId] !== undefined) outflow[bp.accountId] += Number(bp.amountPaid) || 0;
+      const bucket = bp.paid ? outflow : unpaid;
+      if (bucket[bp.accountId] !== undefined) bucket[bp.accountId] += Number(bp.amountPaid) || 0;
     });
     [...m.expensesPay1, ...m.expensesPay2].forEach((e) => {
       if (outflow[e.accountId] !== undefined) outflow[e.accountId] += Number(e.amount) || 0;
@@ -45,7 +54,14 @@ export function computeLedger(months, accounts) {
     const byAccount = {};
     accounts.forEach((a) => {
       const carryOut = carryIn[a.id] + inflow[a.id] - outflow[a.id];
-      byAccount[a.id] = { carryIn: carryIn[a.id], inflow: inflow[a.id], outflow: outflow[a.id], carryOut };
+      byAccount[a.id] = {
+        carryIn: carryIn[a.id],
+        inflow: inflow[a.id],
+        outflow: outflow[a.id],
+        carryOut,
+        unpaid: unpaid[a.id],
+        afterBills: carryOut - unpaid[a.id],
+      };
       running[a.id] = carryOut;
     });
 
@@ -54,6 +70,8 @@ export function computeLedger(months, accounts) {
     const totalIncomePay1 = (Number(m.pay1.income) || 0) + m.pay1.additions.reduce((s, a) => s + (Number(a.amount) || 0), 0);
     const totalIncomePay2 = (Number(m.pay2.income) || 0) + m.pay2.additions.reduce((s, a) => s + (Number(a.amount) || 0), 0);
     const totalBills = m.billPayments.reduce((s, bp) => s + (Number(bp.amountPaid) || 0), 0);
+    // The part of totalBills not paid yet, so not taken out of any balance.
+    const totalBillsUnpaid = m.billPayments.reduce((s, bp) => s + (bp.paid ? 0 : Number(bp.amountPaid) || 0), 0);
     const totalBillsPay1 = m.billPayments.filter((bp) => bp.slot === 1).reduce((s, bp) => s + (Number(bp.amountPaid) || 0), 0);
     const totalBillsPay2 = m.billPayments.filter((bp) => bp.slot === 2).reduce((s, bp) => s + (Number(bp.amountPaid) || 0), 0);
     // Expenses on excluded (card) accounts are tracked separately (Card tab),
@@ -74,6 +92,7 @@ export function computeLedger(months, accounts) {
     const included = accounts.filter((a) => !a.excludeFromTotal);
     const consolidatedCarryIn = included.reduce((s, a) => s + byAccount[a.id].carryIn, 0);
     const consolidatedCarryOut = included.reduce((s, a) => s + byAccount[a.id].carryOut, 0);
+    const consolidatedAfterBills = included.reduce((s, a) => s + byAccount[a.id].afterBills, 0);
 
     result[m.id] = {
       byAccount,
@@ -82,6 +101,7 @@ export function computeLedger(months, accounts) {
       totalIncomePay1,
       totalIncomePay2,
       totalBills,
+      totalBillsUnpaid,
       totalBillsPay1,
       totalBillsPay2,
       totalExpensesPay1,
@@ -90,6 +110,7 @@ export function computeLedger(months, accounts) {
       totalDebtPayments,
       consolidatedCarryIn,
       consolidatedCarryOut,
+      consolidatedAfterBills,
     };
   });
 
@@ -130,9 +151,16 @@ export function projectLedger(months, accounts, bills, { count = 6, expenseLookb
     // Fall back to the bill's old single default_slot if neither flag is set.
     const effective = slots.length ? slots : [b.defaultSlot || 1];
     effective.forEach((slot) => {
-      recurringBills.push({ id: `f-bill-${b.id}-${slot}`, billId: b.id, amountPaid: Number(b.defaultAmount) || 0, paid: false, accountId: primaryAccount, slot });
+      recurringBills.push({ id: `f-bill-${b.id}-${slot}`, billId: b.id, amountPaid: Number(b.defaultAmount) || 0, paid: true, accountId: primaryAccount, slot });
     });
   });
+
+  // Bills still outstanding in real months don't reduce the carried balance
+  // (see computeLedger), but they will be paid — so a forecast settles them all
+  // in the first projected month instead of pretending the money stays put.
+  const settledBills = real.flatMap((m) =>
+    (m.billPayments || []).filter((bp) => !bp.paid).map((bp) => ({ ...bp, id: `f-settle-${bp.id}`, paid: true }))
+  );
 
   const adjustedExpense = Math.max(0, avgExpense + expenseDelta);
 
@@ -148,7 +176,7 @@ export function projectLedger(months, accounts, bills, { count = 6, expenseLookb
       sequence: (last.sequence || real.length) + i,
       pay1: { income: (Number(last.pay1.income) || 0) + incomeDelta, incomeAccountId: last.pay1.incomeAccountId, additions: (last.pay1.additions || []).map((a) => ({ ...a })) },
       pay2: { income: Number(last.pay2.income) || 0, incomeAccountId: last.pay2.incomeAccountId, additions: (last.pay2.additions || []).map((a) => ({ ...a })) },
-      billPayments: recurringBills.map((bp) => ({ ...bp, id: `${bp.id}-m${i}` })),
+      billPayments: [...(i === 1 ? settledBills : []), ...recurringBills.map((bp) => ({ ...bp, id: `${bp.id}-m${i}` }))],
       expensesPay1: adjustedExpense > 0 ? [{ id: `f-exp-${i}`, category: "Projected spending", amount: adjustedExpense, tag: null, accountId: primaryAccount }] : [],
       expensesPay2: [],
       goalContributions: [],
@@ -1498,16 +1526,17 @@ function stripEqQuoting(s) {
 
 // EQ Bank Card export: Date,Description,Amount — Amount is signed
 // ($ positive = money loaded onto the card from the linked account,
-// negative = a purchase). Only purchases are spending, so loads (every
-// "Load from ..." row) and non-numeric/zero rows are dropped here rather
-// than left for the caller to filter.
+// negative = a purchase). Only purchases are spending, so anything positive
+// is kept out of `rows` and listed in `leftOut` instead: loads, but also
+// cashback and refunds, which the person may want to enter themselves.
 export function parseEqBankCardCsv(text) {
   const rows = parseCsv(text).filter((r) => r.some((c) => c.trim() !== ""));
-  if (!rows.length) return { rows: [], skipped: [] };
+  if (!rows.length) return { rows: [], skipped: [], leftOut: [] };
   const header = rows[0].map((h) => stripEqQuoting(h).toLowerCase());
   const start = header.includes("date") || header.includes("description") ? 1 : 0;
   const out = [];
   const skipped = [];
+  const leftOut = [];
   for (let i = start; i < rows.length; i++) {
     const r = rows[i];
     const description = stripEqQuoting(r[1]);
@@ -1517,24 +1546,31 @@ export function parseEqBankCardCsv(text) {
       skipped.push({ line: i + 1, reason: "Couldn't parse this row" });
       continue;
     }
-    if (amount >= 0) continue; // a load onto the card, not a purchase
-    const date = parseAbbrDate(stripEqQuoting(r[0]));
+    const date = parseAbbrDate(stripEqQuoting(r[0])) || parseFlexibleDate(stripEqQuoting(r[0]));
+    if (amount >= 0) {
+      leftOut.push({ date, description, amount, kind: /^load from\b/i.test(description) ? "load" : "credit" });
+      continue;
+    }
+    if (!date) {
+      skipped.push({ line: i + 1, reason: `Couldn't read the date "${stripEqQuoting(r[0])}"` });
+      continue;
+    }
     out.push({ date, description, amount: Math.abs(amount) });
   }
-  return { rows: out, skipped };
+  return { rows: out, skipped, leftOut };
 }
 
 // Capital One export: Transaction Date,Posted Date,Card No.,Description,
 // Category,Debit,Credit — a purchase has a Debit amount and a blank
 // Credit; a payment/refund has the reverse (e.g. "PAYMENT") and isn't
-// spending, so rows with no Debit are dropped. Capital One's own Category
+// spending, so rows with no Debit go in `leftOut`. Capital One's own Category
 // column is kept as `bankCategory` (a hint only — the household's own
 // category list, matched by suggestCategory(), is what actually gets
 // used, since this household's categories are merchant names, not
 // Capital One's generic buckets like "Dining"/"Merchandise").
 export function parseCapitalOneCsv(text) {
   const rows = parseCsv(text).filter((r) => r.some((c) => c.trim() !== ""));
-  if (!rows.length) return { rows: [], skipped: [] };
+  if (!rows.length) return { rows: [], skipped: [], leftOut: [] };
   const header = rows[0].map((h) => h.trim().toLowerCase());
   const idx = {
     date: header.indexOf("transaction date"),
@@ -1542,28 +1578,39 @@ export function parseCapitalOneCsv(text) {
     description: header.indexOf("description"),
     category: header.indexOf("category"),
     debit: header.indexOf("debit"),
+    credit: header.indexOf("credit"),
   };
   const out = [];
   const skipped = [];
+  const leftOut = [];
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
     const debitStr = (r[idx.debit] || "").trim();
-    if (!debitStr) continue; // a payment/credit, not a purchase
-    const amount = parseFloat(debitStr.replace(/[$,]/g, ""));
     const description = (r[idx.description] || "").trim();
+    const date = parseFlexibleDate(r[idx.date]);
+    if (!debitStr) {
+      const credit = parseFloat((r[idx.credit] || "").replace(/[$,]/g, "")) || 0;
+      leftOut.push({ date, description, amount: credit, kind: /^payment\b/i.test(description) ? "payment" : "credit" });
+      continue;
+    }
+    const amount = parseFloat(debitStr.replace(/[$,]/g, ""));
     if (!description || Number.isNaN(amount)) {
       skipped.push({ line: i + 1, reason: "Couldn't parse this row" });
       continue;
     }
+    if (!date) {
+      skipped.push({ line: i + 1, reason: `Couldn't read the date "${(r[idx.date] || "").trim()}"` });
+      continue;
+    }
     out.push({
-      date: (r[idx.date] || "").trim(),
+      date,
       description,
       amount,
       cardNo: (r[idx.cardNo] || "").trim(),
       bankCategory: (r[idx.category] || "").trim(),
     });
   }
-  return { rows: out, skipped };
+  return { rows: out, skipped, leftOut };
 }
 
 // Matches a bank row's own card-number column against a debt by the
@@ -1579,28 +1626,35 @@ export function matchDebtByCardNo(cardNo, debts) {
 }
 
 function normalizeForMatch(s) {
-  return String(s || "").toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
+  // Apostrophes vanish rather than split a word, so "Joe's" and "JOES" agree.
+  return String(s || "").toUpperCase().replace(/['’]/g, "").replace(/[^A-Z0-9]+/g, " ").trim();
 }
 
 // Suggests one of the household's own existing category names for a bank
 // transaction description, by normalizing both and checking whether a
 // category's "base" (the part before a " - " suffix, e.g. "JOE'S FAST
-// FUEL" from "JOE'S FAST FUEL - Gas") appears in the description. Several
-// categories can share a base (a plain "BIG STORE" vs "BIG STORE - Diapers");
-// among matches, prefers the shortest/plainest one, since a more specific
-// suffix is a judgment call the merchant name alone can't make. Returns ""
+// FUEL" from "JOE'S FAST FUEL - Gas") appears in the description as whole
+// words. The longest matching base wins ("JOE'S FAST FUEL" over "JOE'S").
+// Several categories can share a base (a plain "BIG STORE" vs "BIG STORE -
+// Diapers"); among those, prefers the shortest/plainest one, since a more
+// specific suffix is a judgment call the merchant name alone can't make. Returns ""
 // if nothing matches — left for manual review rather than guessed at.
 export function suggestCategory(description, knownCategories) {
   const normDesc = normalizeForMatch(description);
   if (!normDesc) return "";
   let best = "";
+  let bestBase = "";
   for (const category of knownCategories || []) {
     const name = String(category || "").trim();
     if (!name) continue;
     const base = name.split(/\s+-\s+/)[0];
     const normBase = normalizeForMatch(base);
-    if (!normBase || !normDesc.includes(normBase)) continue;
-    if (!best || name.length < best.length) best = name;
+    if (!normBase || !` ${normDesc} `.includes(` ${normBase} `)) continue;
+    const closer = normBase.length - bestBase.length;
+    if (!best || closer > 0 || (closer === 0 && name.length < best.length)) {
+      best = name;
+      bestBase = normBase;
+    }
   }
   return best;
 }
@@ -1653,6 +1707,8 @@ export function parseFlexibleDate(s) {
       return `${ymd[1]}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
     }
   }
+  const abbr = parseAbbrDate(str); // "20 Oct 2026", as EQ writes it
+  if (abbr) return abbr;
   const mdy = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (mdy) {
     const month = Number(mdy[1]);

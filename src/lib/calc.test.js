@@ -89,6 +89,28 @@ const ACCT_A = { id: "a", startingBalance: 100 };
 const ACCT_B = { id: "b", startingBalance: 50 };
 
 describe("computeLedger", () => {
+  it("doesn't let an unpaid bill reduce the balance or what carries to the next month", () => {
+    const m1 = makeMonth("m1", {
+      billPayments: [
+        { id: "p", accountId: "a", amountPaid: 30, paid: true },
+        { id: "u", accountId: "a", amountPaid: 50, paid: false },
+      ],
+    });
+    const before = computeLedger([m1, makeMonth("m2")], [ACCT_A, ACCT_B]);
+    expect(before.m1.byAccount.a).toMatchObject({ outflow: 30, carryOut: 70, unpaid: 50, afterBills: 20 });
+    expect(before.m1.consolidatedCarryOut).toBe(120);
+    expect(before.m1.consolidatedAfterBills).toBe(70);
+    expect(before.m2.byAccount.a.carryIn).toBe(70);
+    // Still reported as a bill of that month, paid or not.
+    expect(before.m1.totalBills).toBe(80);
+
+    // Paying it later comes out of its own month and flows forward.
+    m1.billPayments[1].paid = true;
+    const after = computeLedger([m1, makeMonth("m2")], [ACCT_A, ACCT_B]);
+    expect(after.m1.consolidatedCarryOut).toBe(70);
+    expect(after.m2.byAccount.a.carryIn).toBe(20);
+  });
+
   it("carries starting balances through an empty month", () => {
     const ledger = computeLedger([makeMonth("m1")], [ACCT_A, ACCT_B]);
     expect(ledger.m1.byAccount.a.carryOut).toBe(100);
@@ -100,7 +122,7 @@ describe("computeLedger", () => {
     const month = makeMonth("m1", {
       pay1: { income: 2000, incomeAccountId: "a", additions: [{ accountId: "a", amount: 100 }] },
       pay2: { income: 1000, incomeAccountId: "b", additions: [] },
-      billPayments: [{ accountId: "a", amountPaid: 300 }],
+      billPayments: [{ accountId: "a", amountPaid: 300, paid: true }],
       expensesPay1: [{ accountId: "a", amount: 50 }],
       expensesPay2: [{ accountId: "b", amount: 25 }],
       goalContributions: [{ accountId: "a", amount: 200 }],
@@ -128,7 +150,7 @@ describe("computeLedger", () => {
       pay2: { income: 0, incomeAccountId: "b", additions: [] },
     });
     const m2 = makeMonth("m2", {
-      billPayments: [{ accountId: "a", amountPaid: 200 }],
+      billPayments: [{ accountId: "a", amountPaid: 200, paid: true }],
     });
     const ledger = computeLedger([m1, m2], [ACCT_A, ACCT_B]);
 
@@ -206,8 +228,8 @@ describe("computeLedger", () => {
   it("counts both payments of a bill assigned to Pay 1 and Pay 2", () => {
     const month = makeMonth("m1", {
       billPayments: [
-        { billId: "b1", accountId: "a", amountPaid: 300, slot: 1 },
-        { billId: "b1", accountId: "a", amountPaid: 300, slot: 2 },
+        { billId: "b1", accountId: "a", amountPaid: 300, slot: 1, paid: true },
+        { billId: "b1", accountId: "a", amountPaid: 300, slot: 2, paid: true },
       ],
     });
     const ledger = computeLedger([month], [ACCT_A]);
@@ -436,7 +458,7 @@ describe("averageNetChange", () => {
     // m1: total starts at 150 (100 + 50), +500 income -> ends 650. delta +500.
     const m1 = makeMonth("m1", { pay1: { income: 500, incomeAccountId: "a", additions: [] } });
     // m2: carries in 650, -200 bill -> ends 450. delta -200.
-    const m2 = makeMonth("m2", { billPayments: [{ accountId: "a", amountPaid: 200 }] });
+    const m2 = makeMonth("m2", { billPayments: [{ accountId: "a", amountPaid: 200, paid: true }] });
     const ledger = computeLedger([m1, m2], [ACCT_A, ACCT_B]);
     // average of (+500, -200) = +150
     expect(averageNetChange([m1, m2], ledger)).toBe(150);
@@ -454,7 +476,7 @@ describe("projectLedger", () => {
     sequence: 1,
     pay1: { income: 4000, incomeAccountId: "a", additions: [] },
     pay2: { income: 0, incomeAccountId: "a", additions: [] },
-    billPayments: [{ billId: "b1", accountId: "a", amountPaid: 1000, slot: 1 }],
+    billPayments: [{ billId: "b1", accountId: "a", amountPaid: 1000, slot: 1, paid: true }],
     expensesPay1: [{ category: "Food", amount: 500, accountId: "a" }],
   });
   const bills = [{ id: "b1", name: "Rent", autoAdd: true, addToSlot1: true, addToSlot2: false, defaultAmount: 1000 }];
@@ -468,6 +490,14 @@ describe("projectLedger", () => {
     expect(ledger.m1.consolidatedCarryOut).toBe(3500);
     expect(ledger["forecast-1"].consolidatedCarryOut).toBe(6000);
     expect(ledger["forecast-3"].consolidatedCarryOut).toBe(11000);
+  });
+
+  it("settles outstanding bills once, in the first projected month", () => {
+    const owing = { ...realMonth, billPayments: [{ id: "x", billId: "b1", accountId: "a", amountPaid: 1000, slot: 1, paid: false }] };
+    const { ledger } = projectLedger([owing], acct, bills, { count: 2 });
+    expect(ledger.m1.consolidatedCarryOut).toBe(4500); // not paid yet
+    expect(ledger["forecast-1"].consolidatedCarryOut).toBe(6000); // same as if it had been paid
+    expect(ledger["forecast-2"].consolidatedCarryOut).toBe(8500);
   });
 
   it("returns an empty projection when there are no real months", () => {
@@ -642,7 +672,7 @@ describe("monthlyEndingBalances", () => {
   it("returns the consolidated ending balance per month in order", () => {
     const months = [
       makeMonth("m1", { pay1: { income: 500, incomeAccountId: "a", additions: [] }, pay2: { income: 0, incomeAccountId: "b", additions: [] } }),
-      makeMonth("m2", { billPayments: [{ accountId: "a", amountPaid: 100 }] }),
+      makeMonth("m2", { billPayments: [{ accountId: "a", amountPaid: 100, paid: true }] }),
     ];
     const ledger = computeLedger(months, [ACCT_A, ACCT_B]);
     expect(monthlyEndingBalances(months, ledger)).toEqual([
@@ -1606,7 +1636,7 @@ describe("buildLedgerCsv", () => {
         monthLabel: "June 2026",
         pay1: { income: 2000, incomeAccountId: "a", additions: [] },
         pay2: { income: 0, incomeAccountId: "a", additions: [] },
-        billPayments: [{ billId: "b1", accountId: "a", amountPaid: 800 }],
+        billPayments: [{ billId: "b1", accountId: "a", amountPaid: 800, paid: true }],
         expensesPay1: [{ category: "Groceries", amount: 120, accountId: "a" }],
       }),
     ],
@@ -1693,7 +1723,7 @@ describe("latestAccountBalances", () => {
   });
 
   it("returns the last month's carryOut per account", () => {
-    const months = [makeMonth("m1"), makeMonth("m2", { billPayments: [{ accountId: "a", amountPaid: 40 }] })];
+    const months = [makeMonth("m1"), makeMonth("m2", { billPayments: [{ accountId: "a", amountPaid: 40, paid: true }] })];
     const ledger = computeLedger(months, [ACCT_A]);
     const out = latestAccountBalances([ACCT_A], months, ledger);
     expect(out.a).toBe(60); // 100 - 40

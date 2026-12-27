@@ -28,7 +28,6 @@ function GoalsTab({ goals, accounts, goalBalances, onChanged, onPatch }) {
     await undoableDelete({
       label: `Goal "${goal.name}"`,
       doDelete: () => db.deleteGoal(goal.id),
-      doRestore: () => db.restoreGoal(goal),
       onChanged, toast,
     });
   };

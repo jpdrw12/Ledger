@@ -5,6 +5,32 @@ follows [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [semantic versioning](https://semver.org/). The version is bumped on each
 commit via `./bump-version.sh`.
 
+## [0.51.0]
+
+### Added
+- **History tab**: every change is recorded. Revert one change, or go back to
+  before it and undo everything since. Reverts can be undone too.
+- **Ctrl+Z** now undoes any change made since the app was opened, not just the
+  last delete, and steps further back each time.
+- **Bank Import** opens EQ Bank and Capital One files together, remembers the
+  category chosen for each merchant, unticks transactions already in the
+  ledger, and lists what it left out.
+
+### Changed
+- **Carry-over**: an unpaid bill no longer reduces a month's ending balance or
+  what carries into the next month. "After unpaid bills" shows what would be
+  left. Forecasts still count outstanding bills, in the first projected month.
+- One converted bank file now works on both Card Spending and Debt Spending:
+  each takes its own rows, and rows already in the ledger are skipped.
+- The report's "Bills paid" counts only bills that are paid.
+
+### Fixed
+- Undoing a deleted debt lost its charges, and undoing a deleted goal lost its
+  auto-contribution.
+- Moving a charge to another debt lost its date.
+- A Capital One row with no matching card number couldn't be exported when
+  there was only one spendable debt.
+
 ## [0.48.1]
 
 ### Fixed

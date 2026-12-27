@@ -894,6 +894,7 @@ export function AccountSelect({ accounts, value, onChange }) {
 export function DebtSelect({ debts, value, onChange }) {
   return (
     <select className="account-select" value={value || ""} onChange={(e) => onChange(e.target.value)}>
+      {!value && <option value="" disabled>Choose a debt…</option>}
       {debts.map((d) => (
         <option key={d.id} value={d.id}>
           {d.name}

@@ -6,6 +6,7 @@ import { exportTextFile, importTextFile } from "../lib/backup.js";
 import { DebtSelect, MonthSection, Sparkline, ScrollPanel, parseNumberInput, Collapsible, GroupedCategoryList, MonthRangeFilter, useShowLimit, ShowLimitControl, DateInput } from "./Shared.jsx";
 import { useToast } from "./Toast.jsx";
 import { undoableDelete } from "../lib/undo.js";
+import { detectBankFormat, splitImportRows, dropAlreadyImported, importNotes } from "../lib/bankImport.js";
 
 // Dedicated view for spending charged to "spendable" debts, tracked month by
 // month. A charge raises the debt's balance (like a purchase on a credit card);
@@ -85,6 +86,27 @@ function DebtSpendingTab({ state, onChanged }) {
     onChanged();
   };
 
+  // Reads a chosen CSV and keeps the rows meant for this tab. Returns null if
+  // there's nothing to import (having said why). A Tag column is ignored —
+  // debt charges have no tag field.
+  const readImportFile = async () => {
+    const text = await importTextFile();
+    if (text == null) return null;
+    if (detectBankFormat(text)) {
+      toast("That's the file straight from the bank. Open it on the Bank Import tab first, then import the CSV it saves.", "error");
+      return null;
+    }
+    const { mine, other } = splitImportRows(parseExpensesCsv(text), "debt");
+    const debtOf = (r) => (r.debt ? spendableDebts.find((d) => d.name.toLowerCase() === r.debt.toLowerCase())?.id : spendableDebts[0].id);
+    const { fresh, already } = dropAlreadyImported(mine, "debt", state, debtOf);
+    const passedOver = { already, other: other.length, otherTab: "Card Spending" };
+    if (!fresh.length) {
+      toast(`Nothing to import. ${importNotes(passedOver) || "No charge rows found in that file."}`, "error");
+      return null;
+    }
+    return { rows: fresh, passedOver };
+  };
+
   // Shared by both import buttons: resolves each row's Debt against
   // spendable debts (defaulting to the first when blank) and inserts it
   // under the given month label.
@@ -109,21 +131,13 @@ function DebtSpendingTab({ state, onChanged }) {
 
   const importDebtCharges = async (monthLabel) => {
     try {
-      const text = await importTextFile();
-      if (text == null) return;
-      const rows = parseExpensesCsv(text); // Tag column, if present, is ignored — debt charges have no tag field.
-      if (!rows.length) {
-        toast("No charge rows found in that file.", "error");
-        return;
-      }
-      const { imported, failed } = await importRowsIntoLabel(rows, monthLabel);
+      const file = await readImportFile();
+      if (!file) return;
+      const { rows, passedOver } = file;
+      const { imported, failed } = await db.runAction(`Imported debt charges into ${monthLabel}`, () => importRowsIntoLabel(rows, monthLabel));
       onChanged();
       const summary = imported ? `Imported ${imported} debt charge${imported === 1 ? "" : "s"} into ${monthLabel}.` : "Nothing imported.";
-      if (failed.length) {
-        toast(`${summary} ${failed.length} row${failed.length === 1 ? "" : "s"} skipped — first: ${failed[0]}`, imported ? "success" : "error");
-      } else {
-        toast(summary, "success");
-      }
+      toast(`${summary} ${importNotes({ ...passedOver, failed })}`.trim(), imported ? "success" : "error");
     } catch (e) {
       toast(`Import failed: ${e}`, "error");
     }
@@ -135,13 +149,9 @@ function DebtSpendingTab({ state, onChanged }) {
   // buttons above stay for a quick single-month CSV that doesn't need one.
   const importDebtChargesAcrossMonths = async () => {
     try {
-      const text = await importTextFile();
-      if (text == null) return;
-      const rows = parseExpensesCsv(text);
-      if (!rows.length) {
-        toast("No charge rows found in that file.", "error");
-        return;
-      }
+      const file = await readImportFile();
+      if (!file) return;
+      const { rows, passedOver } = file;
       let imported = 0;
       const failed = [];
       const byLabel = new Map();
@@ -154,18 +164,16 @@ function DebtSpendingTab({ state, onChanged }) {
         if (!byLabel.has(resolved.label)) byLabel.set(resolved.label, []);
         byLabel.get(resolved.label).push(r);
       }
-      for (const [label, labelRows] of byLabel) {
-        const result = await importRowsIntoLabel(labelRows, label);
-        imported += result.imported;
-        failed.push(...result.failed);
-      }
+      await db.runAction("Imported debt charges", async () => {
+        for (const [label, labelRows] of byLabel) {
+          const result = await importRowsIntoLabel(labelRows, label);
+          imported += result.imported;
+          failed.push(...result.failed);
+        }
+      });
       onChanged();
       const summary = imported ? `Imported ${imported} debt charge${imported === 1 ? "" : "s"} across ${byLabel.size} month${byLabel.size === 1 ? "" : "s"}.` : "Nothing imported.";
-      if (failed.length) {
-        toast(`${summary} ${failed.length} row${failed.length === 1 ? "" : "s"} skipped — first: ${failed[0]}`, imported ? "success" : "error");
-      } else {
-        toast(summary, "success");
-      }
+      toast(`${summary} ${importNotes({ ...passedOver, failed })}`.trim(), imported ? "success" : "error");
     } catch (e) {
       toast(`Import failed: ${e}`, "error");
     }
@@ -197,7 +205,6 @@ function DebtSpendingTab({ state, onChanged }) {
     await undoableDelete({
       label: `Debt charge "${c.category || "row"}"`,
       doDelete: () => db.deleteDebtCharge(c.id),
-      doRestore: () => db.restoreDebtCharge(c),
       onChanged, toast,
     });
   };
@@ -386,8 +393,10 @@ function DebtSpendingTab({ state, onChanged }) {
   // to the new one (delete + re-add keeps both stored balances correct).
   async function updateChargeDebt(c, newDebtId) {
     if (newDebtId === c.debtId) return;
-    await db.deleteDebtCharge(c.id);
-    await db.addDebtCharge(newDebtId, { monthLabel: c.monthLabel, category: c.category, amount: c.amount });
+    await db.runAction(`Moved debt charge "${c.category || "row"}" to ${spendableDebts.find((d) => d.id === newDebtId)?.name || "another debt"}`, async () => {
+      await db.deleteDebtCharge(c.id);
+      await db.addDebtCharge(newDebtId, { monthLabel: c.monthLabel, category: c.category, amount: c.amount, date: c.date });
+    });
     onChanged();
   }
 }

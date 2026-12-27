@@ -678,6 +678,20 @@ export const css = `
   .backup-group-count { font-family: ui-monospace, monospace; font-size:11px; color:var(--ink-soft); background:var(--card); border:1px solid var(--paper-line); border-radius:var(--radius-pill); padding:1px 8px; }
   .backup-archive-icon { color:var(--ink-soft); }
   .retention-toggle { display:flex; align-items:center; gap:6px; font-size:13px; color:var(--ink-soft); cursor:pointer; }
+  .ledger-row.over { box-shadow:inset 3px 0 0 var(--deficit); padding-left:8px; }
+  .bank-row-desc { flex:2 1 180px; min-width:0; font-size:12.5px; color:var(--ink-soft); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .history-search { display:flex; align-items:center; gap:8px; max-width:340px; color:var(--ink-soft); }
+  .history-day { font-size:12px; font-weight:600; color:var(--ink-soft); margin:18px 0 2px; }
+  .history-entry { display:flex; align-items:center; gap:10px; padding:6px 0; border-bottom:1px solid var(--paper-line); flex-wrap:wrap; }
+  .history-time { font-size:11.5px; color:var(--ink-soft); flex:0 0 42px; }
+  .history-title { flex:1 1 260px; min-width:0; display:flex; align-items:center; gap:6px; background:none; border:none; padding:3px 0; font:inherit; font-size:13px; color:var(--ink); text-align:left; cursor:pointer; }
+  .history-title:disabled { cursor:default; }
+  .history-text { overflow-wrap:anywhere; }
+  .history-entry.reverted .history-text { text-decoration:line-through; color:var(--ink-soft); }
+  .history-actions { display:flex; gap:6px; }
+  .history-actions .btn-secondary { margin-top:0; padding:4px 9px; font-size:11.5px; }
+  .history-details { margin:0; padding:6px 0 8px 70px; border-bottom:1px solid var(--paper-line); font-size:12px; color:var(--ink-soft); }
+  .history-details li { margin:2px 0; overflow-wrap:anywhere; }
   .due-date-hint { font-size:12px; color:var(--stamp); background:var(--warn-bg); border:1px solid var(--warn-line); border-radius:var(--radius-sm); padding:6px 10px; margin:10px 0 0; }
   .month-toolbar { display:flex; gap:8px; margin:10px 0 0; }
   .month-toolbar .btn-secondary { margin-top:0; }

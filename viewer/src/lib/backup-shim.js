@@ -31,3 +31,7 @@ export async function exportHtmlFile(defaultName, contents) {
 export async function importTextFile() {
   return null;
 }
+
+export async function importTextFiles() {
+  return null;
+}

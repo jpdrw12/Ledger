@@ -47,7 +47,6 @@ function AccountsTab({ accounts, balances, consolidated, onChanged, onPatch }) {
     await undoableDelete({
       label: `Account "${acc.name}"`,
       doDelete: () => db.deleteAccount(acc.id),
-      doRestore: () => db.restoreAccount(acc),
       onChanged, toast,
     });
   };

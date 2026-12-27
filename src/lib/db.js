@@ -7,6 +7,9 @@ export async function getDb() {
   if (!dbInstance) {
     // Each user profile is its own database file (see profiles.js).
     dbInstance = await Database.load(`sqlite:${activeProfileDb()}`);
+    // An action interrupted by the app closing would leave its name behind,
+    // and everything written afterwards would be recorded as part of it.
+    await setActionContext(dbInstance, null, null, null);
   }
   return dbInstance;
 }
@@ -40,6 +43,47 @@ export async function closeDb() {
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 // ---------------------------------------------------------------------
+// Actions — groups every row written while `fn` runs into one entry in the
+// change history (migration 0025), so "Add month" is one thing to revert
+// rather than twenty. Nested calls join the outer action, so db functions
+// that write several rows wrap themselves and callers can wrap those again.
+// `label` is what the History tab shows; null derives it from the rows.
+//
+// The database only holds one current action, so an unrelated edit that lands
+// mid-action joins it. That's visible in the entry's details, and is why the
+// context is only cleared once every overlapping call has finished.
+// ---------------------------------------------------------------------
+let openActions = 0;
+let currentBatch = null;
+
+async function setActionContext(db, batch, label, reverts) {
+  try {
+    await db.execute("UPDATE change_context SET batch = $1, label = $2, reverts = $3 WHERE id = 1", [batch, label, reverts]);
+  } catch (e) {
+    // The backup viewer can open files from before 0025, which have no history.
+    if (!/no such table/i.test(String(e?.message || e))) throw e;
+  }
+}
+
+// Resolves to whatever `fn` returns; `fn` receives the action's batch id.
+export async function runAction(label, fn, { reverts = null } = {}) {
+  const outermost = openActions === 0;
+  if (outermost) currentBatch = uid() + uid();
+  const batch = currentBatch;
+  openActions++;
+  try {
+    if (outermost) await setActionContext(await getDb(), batch, label, reverts);
+    return await fn(batch);
+  } finally {
+    openActions--;
+    if (openActions === 0) {
+      currentBatch = null;
+      await setActionContext(await getDb(), null, null, null);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
 // Accounts
 // ---------------------------------------------------------------------
 export async function getAccounts() {
@@ -62,13 +106,19 @@ async function setOrder(db, table, orderedIds) {
 }
 
 export async function reorderAccounts(orderedIds) {
-  await setOrder(await getDb(), "accounts", orderedIds);
+  return runAction("Reordered accounts", async () => {
+    await setOrder(await getDb(), "accounts", orderedIds);
+  });
 }
 export async function reorderGoals(orderedIds) {
-  await setOrder(await getDb(), "goals", orderedIds);
+  return runAction("Reordered savings goals", async () => {
+    await setOrder(await getDb(), "goals", orderedIds);
+  });
 }
 export async function reorderDebts(orderedIds) {
-  await setOrder(await getDb(), "debts", orderedIds);
+  return runAction("Reordered debts", async () => {
+    await setOrder(await getDb(), "debts", orderedIds);
+  });
 }
 
 export async function upsertAccount(acc) {
@@ -117,32 +167,32 @@ export async function countAccountReferences(id) {
 // silently, if nothing catches the rejected promise, which is exactly
 // what made this look like a frozen, undeletable account rather than a
 // real (and fixable) error.
-// Reassigns every reference from one account to another, returning the ids of
-// the rows that were touched (per table/column) so restoreAccount() can move
-// them back for undo.
+// Returns the ids of the rows that were touched, per table/column.
 export async function reassignAccountReferences(fromId, toId) {
-  const db = await getDb();
-  const grab = async (table, col) =>
-    (await db.select(`SELECT id FROM ${table} WHERE ${col} = $1`, [fromId])).map((r) => r.id);
-  const affected = {
-    payBlocks: await grab("pay_blocks", "income_account_id"),
-    additions: await grab("additions", "account_id"),
-    billPayments: await grab("bill_payments", "account_id"),
-    expenses: await grab("expenses", "account_id"),
-    goalContributions: await grab("goal_contributions", "account_id"),
-    debtPayments: await grab("month_debt_payments", "account_id"),
-    transfersFrom: await grab("transfers", "from_account_id"),
-    transfersTo: await grab("transfers", "to_account_id"),
-  };
-  await db.execute("UPDATE pay_blocks SET income_account_id = $1 WHERE income_account_id = $2", [toId, fromId]);
-  await db.execute("UPDATE additions SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
-  await db.execute("UPDATE bill_payments SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
-  await db.execute("UPDATE expenses SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
-  await db.execute("UPDATE goal_contributions SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
-  await db.execute("UPDATE month_debt_payments SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
-  await db.execute("UPDATE transfers SET from_account_id = $1 WHERE from_account_id = $2", [toId, fromId]);
-  await db.execute("UPDATE transfers SET to_account_id = $1 WHERE to_account_id = $2", [toId, fromId]);
-  return affected;
+  return runAction(null, async () => {
+    const db = await getDb();
+    const grab = async (table, col) =>
+      (await db.select(`SELECT id FROM ${table} WHERE ${col} = $1`, [fromId])).map((r) => r.id);
+    const affected = {
+      payBlocks: await grab("pay_blocks", "income_account_id"),
+      additions: await grab("additions", "account_id"),
+      billPayments: await grab("bill_payments", "account_id"),
+      expenses: await grab("expenses", "account_id"),
+      goalContributions: await grab("goal_contributions", "account_id"),
+      debtPayments: await grab("month_debt_payments", "account_id"),
+      transfersFrom: await grab("transfers", "from_account_id"),
+      transfersTo: await grab("transfers", "to_account_id"),
+    };
+    await db.execute("UPDATE pay_blocks SET income_account_id = $1 WHERE income_account_id = $2", [toId, fromId]);
+    await db.execute("UPDATE additions SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
+    await db.execute("UPDATE bill_payments SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
+    await db.execute("UPDATE expenses SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
+    await db.execute("UPDATE goal_contributions SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
+    await db.execute("UPDATE month_debt_payments SET account_id = $1 WHERE account_id = $2", [toId, fromId]);
+    await db.execute("UPDATE transfers SET from_account_id = $1 WHERE from_account_id = $2", [toId, fromId]);
+    await db.execute("UPDATE transfers SET to_account_id = $1 WHERE to_account_id = $2", [toId, fromId]);
+    return affected;
+  });
 }
 
 // ---------------------------------------------------------------------
@@ -170,40 +220,65 @@ const CATEGORY_SOURCES = {
 // "Uncategorized" bucket, and the reserved '' budget-total row) are never
 // touched.
 export async function renameCategory(source, oldName, newName) {
-  const spec = CATEGORY_SOURCES[source];
-  if (!spec) throw new Error(`Unknown category source "${source}"`);
-  const from = (oldName || "").trim();
-  const to = (newName || "").trim();
-  if (!from || !to) throw new Error("Category name can't be blank.");
-  if (from.toLowerCase() === to.toLowerCase() && from === to) return { rowsRenamed: 0, budgetsMoved: 0 };
+  return runAction(`Renamed "${oldName}" to "${newName}"`, async () => {
+    const spec = CATEGORY_SOURCES[source];
+    if (!spec) throw new Error(`Unknown category source "${source}"`);
+    const from = (oldName || "").trim();
+    const to = (newName || "").trim();
+    if (!from || !to) throw new Error("Category name can't be blank.");
+    if (from.toLowerCase() === to.toLowerCase() && from === to) return { rowsRenamed: 0, budgetsMoved: 0 };
 
+    const db = await getDb();
+
+    const budgetMoves = [];
+    for (const bt of spec.budgetTables) {
+      const oldRows = await db.select(`SELECT category FROM ${bt} WHERE LOWER(TRIM(category)) = LOWER($1) AND category != ''`, [from]);
+      const newRows = await db.select(`SELECT category FROM ${bt} WHERE LOWER(TRIM(category)) = LOWER($1) AND category != ''`, [to]);
+      // Pre-existing duplicate-cased budget rows under one name (shouldn't
+      // normally happen — the budget key is case-sensitive) make "the" old or
+      // new row ambiguous; bail rather than guess which one wins.
+      if (oldRows.length > 1 || newRows.length > 1) {
+        throw new Error(`${bt.replace(/_/g, " ")} already has more than one budget matching "${oldRows.length > 1 ? from : to}" — merge those first, then rename.`);
+      }
+      if (!oldRows.length) continue;
+      if (newRows.length && newRows[0].category !== oldRows[0].category) {
+        throw new Error(`"${to}" already has its own budget in ${bt.replace(/_/g, " ")} — resolve that budget first, then rename.`);
+      }
+      budgetMoves.push({ table: bt, oldKey: oldRows[0].category });
+    }
+
+    const countRows = await db.select(`SELECT COUNT(*) AS n FROM ${spec.table} WHERE LOWER(TRIM(category)) = LOWER($1)`, [from]);
+    const rowsRenamed = Number(countRows[0]?.n) || 0;
+    await db.execute(`UPDATE ${spec.table} SET category = $1 WHERE LOWER(TRIM(category)) = LOWER($2)`, [to, from]);
+    for (const move of budgetMoves) {
+      await db.execute(`UPDATE ${move.table} SET category = $1 WHERE category = $2`, [to, move.oldKey]);
+    }
+    await moveCategoryGroupMembership(db, source, from, to);
+    const bankSource = { expenses: "card", debtCharges: "debt" }[source];
+    if (bankSource) {
+      await db.execute("UPDATE merchant_categories SET category = $1 WHERE source = $2 AND LOWER(TRIM(category)) = LOWER($3)", [to, bankSource, from]);
+    }
+    return { rowsRenamed, budgetsMoved: budgetMoves.length };
+  });
+}
+
+// ---------------------------------------------------------------------
+// Merchant categories — what the Bank Import tab remembers between files.
+// `merchant` is a merchantKey() from bankImport.js; source is 'card' | 'debt'.
+// ---------------------------------------------------------------------
+export async function getMerchantCategories() {
   const db = await getDb();
+  return db.select("SELECT source, merchant, category FROM merchant_categories");
+}
 
-  const budgetMoves = [];
-  for (const bt of spec.budgetTables) {
-    const oldRows = await db.select(`SELECT category FROM ${bt} WHERE LOWER(TRIM(category)) = LOWER($1) AND category != ''`, [from]);
-    const newRows = await db.select(`SELECT category FROM ${bt} WHERE LOWER(TRIM(category)) = LOWER($1) AND category != ''`, [to]);
-    // Pre-existing duplicate-cased budget rows under one name (shouldn't
-    // normally happen — the budget key is case-sensitive) make "the" old or
-    // new row ambiguous; bail rather than guess which one wins.
-    if (oldRows.length > 1 || newRows.length > 1) {
-      throw new Error(`${bt.replace(/_/g, " ")} already has more than one budget matching "${oldRows.length > 1 ? from : to}" — merge those first, then rename.`);
-    }
-    if (!oldRows.length) continue;
-    if (newRows.length && newRows[0].category !== oldRows[0].category) {
-      throw new Error(`"${to}" already has its own budget in ${bt.replace(/_/g, " ")} — resolve that budget first, then rename.`);
-    }
-    budgetMoves.push({ table: bt, oldKey: oldRows[0].category });
+export async function saveMerchantCategories(entries) {
+  const db = await getDb();
+  for (const e of entries) {
+    await db.execute(
+      "INSERT INTO merchant_categories (source, merchant, category) VALUES ($1, $2, $3) ON CONFLICT(source, merchant) DO UPDATE SET category = $3",
+      [e.source, e.merchant, e.category]
+    );
   }
-
-  const countRows = await db.select(`SELECT COUNT(*) AS n FROM ${spec.table} WHERE LOWER(TRIM(category)) = LOWER($1)`, [from]);
-  const rowsRenamed = Number(countRows[0]?.n) || 0;
-  await db.execute(`UPDATE ${spec.table} SET category = $1 WHERE LOWER(TRIM(category)) = LOWER($2)`, [to, from]);
-  for (const move of budgetMoves) {
-    await db.execute(`UPDATE ${move.table} SET category = $1 WHERE category = $2`, [to, move.oldKey]);
-  }
-  await moveCategoryGroupMembership(db, source, from, to);
-  return { rowsRenamed, budgetsMoved: budgetMoves.length };
 }
 
 // ---------------------------------------------------------------------
@@ -300,8 +375,10 @@ export async function upsertDebt(debt) {
 }
 
 export async function deleteDebt(id) {
-  const db = await getDb();
-  await db.execute("DELETE FROM debts WHERE id = $1", [id]);
+  return runAction(null, async () => {
+    const db = await getDb();
+    await db.execute("DELETE FROM debts WHERE id = $1", [id]);
+  });
 }
 
 export async function logDebtHistory(entry) {
@@ -324,22 +401,26 @@ export async function getDebtHistory() {
 // goal contributions) attaches to an existing month_id afterward.
 // ---------------------------------------------------------------------
 export async function addMonth({ monthLabel, sequence, defaultAccountId }) {
-  const db = await getDb();
-  const monthId = uid();
-  await db.execute("INSERT INTO months (id, month_label, sequence) VALUES ($1, $2, $3)", [monthId, monthLabel, sequence]);
-  for (const slot of [1, 2]) {
-    await db.execute(
-      "INSERT INTO pay_blocks (id, month_id, slot, income, income_account_id) VALUES ($1, $2, $3, 0, $4)",
-      [uid(), monthId, slot, defaultAccountId || null]
-    );
-  }
-  return monthId;
+  return runAction(null, async () => {
+    const db = await getDb();
+    const monthId = uid();
+    await db.execute("INSERT INTO months (id, month_label, sequence) VALUES ($1, $2, $3)", [monthId, monthLabel, sequence]);
+    for (const slot of [1, 2]) {
+      await db.execute(
+        "INSERT INTO pay_blocks (id, month_id, slot, income, income_account_id) VALUES ($1, $2, $3, 0, $4)",
+        [uid(), monthId, slot, defaultAccountId || null]
+      );
+    }
+    return monthId;
+  });
 }
 
 export async function deleteMonth(monthId) {
-  const db = await getDb();
-  // ON DELETE CASCADE handles pay_blocks, additions, bill_payments, expenses, goal_contributions
-  await db.execute("DELETE FROM months WHERE id = $1", [monthId]);
+  return runAction(null, async () => {
+    const db = await getDb();
+    // ON DELETE CASCADE handles pay_blocks, additions, bill_payments, expenses, goal_contributions
+    await db.execute("DELETE FROM months WHERE id = $1", [monthId]);
+  });
 }
 
 export async function renameMonth(monthId, monthLabel) {
@@ -351,10 +432,12 @@ export async function renameMonth(monthId, monthLabel) {
 // park one row at a sentinel value first to avoid a transient collision.
 // Reordering changes carry-over, since later months inherit earlier balances.
 export async function swapMonthSequence(idA, seqA, idB, seqB) {
-  const db = await getDb();
-  await db.execute("UPDATE months SET sequence = -1 WHERE id = $1", [idA]);
-  await db.execute("UPDATE months SET sequence = $1 WHERE id = $2", [seqA, idB]);
-  await db.execute("UPDATE months SET sequence = $1 WHERE id = $2", [seqB, idA]);
+  return runAction("Moved a month", async () => {
+    const db = await getDb();
+    await db.execute("UPDATE months SET sequence = -1 WHERE id = $1", [idA]);
+    await db.execute("UPDATE months SET sequence = $1 WHERE id = $2", [seqA, idB]);
+    await db.execute("UPDATE months SET sequence = $1 WHERE id = $2", [seqB, idA]);
+  });
 }
 
 export async function updatePayBlock(payBlockId, { income, incomeAccountId }) {
@@ -410,8 +493,10 @@ export async function deleteBillPayment(id) {
 }
 
 export async function clearBillPaymentsForMonth(monthId) {
-  const db = await getDb();
-  await db.execute("DELETE FROM bill_payments WHERE month_id = $1", [monthId]);
+  return runAction(null, async () => {
+    const db = await getDb();
+    await db.execute("DELETE FROM bill_payments WHERE month_id = $1", [monthId]);
+  });
 }
 
 // ---------------------------------------------------------------------
@@ -578,51 +663,46 @@ export async function getDebtCharges() {
 }
 
 export async function addDebtCharge(debtId, { monthLabel, category, amount, date }) {
-  const db = await getDb();
-  const id = uid();
-  const amt = Number(amount) || 0;
-  await db.execute(
-    "INSERT INTO debt_charges (id, debt_id, month_label, category, amount, date) VALUES ($1, $2, $3, $4, $5, $6)",
-    [id, debtId, monthLabel, category || null, amt, date || null]
-  );
-  await db.execute("UPDATE debts SET balance = ROUND((balance + $1) * 100) / 100 WHERE id = $2", [amt, debtId]);
-  return id;
+  return runAction(null, async () => {
+    const db = await getDb();
+    const id = uid();
+    const amt = Number(amount) || 0;
+    await db.execute(
+      "INSERT INTO debt_charges (id, debt_id, month_label, category, amount, date) VALUES ($1, $2, $3, $4, $5, $6)",
+      [id, debtId, monthLabel, category || null, amt, date || null]
+    );
+    await db.execute("UPDATE debts SET balance = ROUND((balance + $1) * 100) / 100 WHERE id = $2", [amt, debtId]);
+    return id;
+  });
 }
 
 export async function updateDebtCharge(id, { category, amount, date }) {
-  const db = await getDb();
-  const rows = await db.select("SELECT * FROM debt_charges WHERE id = $1", [id]);
-  if (!rows.length) return;
-  const prev = rows[0];
-  const amt = Number(amount) || 0;
-  await db.execute(
-    "UPDATE debt_charges SET category = $1, amount = $2, date = $3 WHERE id = $4",
-    [category ?? prev.category, amt, date !== undefined ? date || null : prev.date, id]
-  );
-  const delta = amt - (Number(prev.amount) || 0);
-  if (delta !== 0) {
-    await db.execute("UPDATE debts SET balance = ROUND((balance + $1) * 100) / 100 WHERE id = $2", [delta, prev.debt_id]);
-  }
+  return runAction(null, async () => {
+    const db = await getDb();
+    const rows = await db.select("SELECT * FROM debt_charges WHERE id = $1", [id]);
+    if (!rows.length) return;
+    const prev = rows[0];
+    const amt = Number(amount) || 0;
+    await db.execute(
+      "UPDATE debt_charges SET category = $1, amount = $2, date = $3 WHERE id = $4",
+      [category ?? prev.category, amt, date !== undefined ? date || null : prev.date, id]
+    );
+    const delta = amt - (Number(prev.amount) || 0);
+    if (delta !== 0) {
+      await db.execute("UPDATE debts SET balance = ROUND((balance + $1) * 100) / 100 WHERE id = $2", [delta, prev.debt_id]);
+    }
+  });
 }
 
 export async function deleteDebtCharge(id) {
-  const db = await getDb();
-  const rows = await db.select("SELECT * FROM debt_charges WHERE id = $1", [id]);
-  if (!rows.length) return;
-  const charge = rows[0];
-  await db.execute("DELETE FROM debt_charges WHERE id = $1", [id]);
-  await db.execute("UPDATE debts SET balance = ROUND((balance - $1) * 100) / 100 WHERE id = $2", [Number(charge.amount) || 0, charge.debt_id]);
-}
-
-// Undo: re-insert a deleted charge with its original id and re-raise the balance.
-export async function restoreDebtCharge(charge) {
-  const db = await getDb();
-  const amt = Number(charge.amount) || 0;
-  await db.execute(
-    "INSERT INTO debt_charges (id, debt_id, month_label, category, amount, date) VALUES ($1, $2, $3, $4, $5, $6)",
-    [charge.id, charge.debtId, charge.monthLabel, charge.category || null, amt, charge.date || null]
-  );
-  await db.execute("UPDATE debts SET balance = ROUND((balance + $1) * 100) / 100 WHERE id = $2", [amt, charge.debtId]);
+  return runAction(null, async () => {
+    const db = await getDb();
+    const rows = await db.select("SELECT * FROM debt_charges WHERE id = $1", [id]);
+    if (!rows.length) return;
+    const charge = rows[0];
+    await db.execute("DELETE FROM debt_charges WHERE id = $1", [id]);
+    await db.execute("UPDATE debts SET balance = ROUND((balance - $1) * 100) / 100 WHERE id = $2", [Number(charge.amount) || 0, charge.debt_id]);
+  });
 }
 
 // Debt budgets: '' category = the total monthly allowance; others per-category.
@@ -735,22 +815,16 @@ export async function upsertInvestmentAccount(account) {
 }
 
 export async function deleteInvestmentAccount(id) {
-  const db = await getDb();
-  await db.execute("DELETE FROM investment_accounts WHERE id = $1", [id]);
-}
-
-// `values` are in the camelCase shape getInvestmentValues() returns (the UI
-// snapshots an account's own values from state before deleting it).
-export async function restoreInvestmentAccount(account, values = []) {
-  const db = await getDb();
-  await db.execute("INSERT INTO investment_accounts (id, name, sort_order) VALUES ($1, $2, $3)", [account.id, account.name, account.sortOrder || 0]);
-  for (const v of values) {
-    await db.execute("INSERT INTO investment_values (id, investment_account_id, month_label, value) VALUES ($1, $2, $3, $4)", [v.id, v.investmentAccountId, v.monthLabel, v.value]);
-  }
+  return runAction(null, async () => {
+    const db = await getDb();
+    await db.execute("DELETE FROM investment_accounts WHERE id = $1", [id]);
+  });
 }
 
 export async function reorderInvestmentAccounts(orderedIds) {
-  await setOrder(await getDb(), "investment_accounts", orderedIds);
+  return runAction("Reordered investment accounts", async () => {
+    await setOrder(await getDb(), "investment_accounts", orderedIds);
+  });
 }
 
 export async function getInvestmentValues() {
@@ -798,14 +872,6 @@ export async function deleteDividend(id) {
   await db.execute("DELETE FROM dividends WHERE id = $1", [id]);
 }
 
-export async function restoreDividend(dividend) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO dividends (id, investment_account_id, month_label, amount, note) VALUES ($1, $2, $3, $4, $5)",
-    [dividend.id, dividend.investmentAccountId || null, dividend.monthLabel, dividend.amount || 0, dividend.note || null]
-  );
-}
-
 // ---------------------------------------------------------------------
 // Category groups — purely organizational: collapsible groups the
 // Categories tab uses to bucket its (otherwise flat, per-source) category
@@ -841,15 +907,19 @@ export async function renameCategoryGroup(id, name) {
 }
 
 export async function reorderCategoryGroups(orderedIds) {
-  await setOrder(await getDb(), "category_groups", orderedIds);
+  return runAction("Reordered categories", async () => {
+    await setOrder(await getDb(), "category_groups", orderedIds);
+  });
 }
 
 // Ungroups its members (rather than deleting them along with the group) so a
 // deleted group never silently drops a category from view.
 export async function deleteCategoryGroup(id) {
-  const db = await getDb();
-  await db.execute("DELETE FROM category_group_members WHERE group_id = $1", [id]);
-  await db.execute("DELETE FROM category_groups WHERE id = $1", [id]);
+  return runAction(null, async () => {
+    const db = await getDb();
+    await db.execute("DELETE FROM category_group_members WHERE group_id = $1", [id]);
+    await db.execute("DELETE FROM category_groups WHERE id = $1", [id]);
+  });
 }
 
 // Moves `category` into `groupId`, or ungroups it when groupId is null/"".
@@ -870,10 +940,13 @@ export async function setCategoryGroup(source, category, groupId) {
 // group membership (keyed on the literal string) would otherwise silently
 // detach on rename. Called from renameCategory() itself.
 async function moveCategoryGroupMembership(db, source, oldName, newName) {
-  await db.execute(
-    "UPDATE OR REPLACE category_group_members SET category = $1 WHERE source = $2 AND category = $3",
-    [newName, source, oldName]
-  );
+  if (oldName === newName) return;
+  const rows = await db.select("SELECT category FROM category_group_members WHERE source = $1 AND category = $2", [source, oldName]);
+  if (!rows.length) return;
+  // Not UPDATE OR REPLACE: a row dropped by REPLACE fires no delete trigger,
+  // so it would vanish without being recorded in the change history.
+  await db.execute("DELETE FROM category_group_members WHERE source = $1 AND category = $2", [source, newName]);
+  await db.execute("UPDATE category_group_members SET category = $1 WHERE source = $2 AND category = $3", [newName, source, oldName]);
 }
 
 // ---------------------------------------------------------------------
@@ -899,16 +972,18 @@ export async function updateMonthDebtPayment(id, { amount, accountId }) {
 // payment (that would stack a month's interest on every transaction). Interest
 // is applied once per month via applyMonthlyInterest() on the Debts tab.
 export async function applyMonthDebtPayment(id, { debtId, amount, monthLabel, currentBalance }) {
-  const db = await getDb();
-  const newBalance = Math.round((currentBalance - amount) * 100) / 100;
-  const historyId = uid();
-  await db.execute(
-    `INSERT INTO debt_history (id, debt_id, month_label, previous_balance, amount_paid, interest, new_balance, month_debt_payment_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [historyId, debtId, monthLabel, currentBalance, amount, 0, newBalance, id]
-  );
-  await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [newBalance, debtId]);
-  await db.execute("UPDATE month_debt_payments SET applied = 1 WHERE id = $1", [id]);
+  return runAction("Applied a debt payment", async () => {
+    const db = await getDb();
+    const newBalance = Math.round((currentBalance - amount) * 100) / 100;
+    const historyId = uid();
+    await db.execute(
+      `INSERT INTO debt_history (id, debt_id, month_label, previous_balance, amount_paid, interest, new_balance, month_debt_payment_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [historyId, debtId, monthLabel, currentBalance, amount, 0, newBalance, id]
+    );
+    await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [newBalance, debtId]);
+    await db.execute("UPDATE month_debt_payments SET applied = 1 WHERE id = $1", [id]);
+  });
 }
 
 // Charges one month's interest on the current balance — the once-per-month step,
@@ -917,166 +992,47 @@ export async function applyMonthDebtPayment(id, { debtId, amount, monthLabel, cu
 // offer the calculated estimate as a starting point the person can adjust (e.g.
 // their card statement shows a slightly different amount than the estimate).
 export async function applyMonthlyInterest(debtId, { monthLabel, currentBalance, apr, interestOverride }) {
-  const db = await getDb();
-  const interest = interestOverride != null ? Math.round(Number(interestOverride) * 100) / 100 : Math.round(currentBalance * (apr / 12) * 100) / 100;
-  const newBalance = Math.round((currentBalance + interest) * 100) / 100;
-  await db.execute(
-    `INSERT INTO debt_history (id, debt_id, month_label, previous_balance, amount_paid, interest, new_balance)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [uid(), debtId, monthLabel, currentBalance, 0, interest, newBalance]
-  );
-  await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [newBalance, debtId]);
+  return runAction("Applied monthly interest", async () => {
+    const db = await getDb();
+    const interest = interestOverride != null ? Math.round(Number(interestOverride) * 100) / 100 : Math.round(currentBalance * (apr / 12) * 100) / 100;
+    const newBalance = Math.round((currentBalance + interest) * 100) / 100;
+    await db.execute(
+      `INSERT INTO debt_history (id, debt_id, month_label, previous_balance, amount_paid, interest, new_balance)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [uid(), debtId, monthLabel, currentBalance, 0, interest, newBalance]
+    );
+    await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [newBalance, debtId]);
+  });
 }
 
 export async function deleteDebtHistoryEntry(historyId) {
-  const db = await getDb();
-  const rows = await db.select("SELECT * FROM debt_history WHERE id = $1", [historyId]);
-  if (!rows.length) return;
-  const entry = rows[0];
-  await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [entry.previous_balance, entry.debt_id]);
-  // Delete history first — it holds the FK reference to month_debt_payments,
-  // so the month payment can't be deleted while this row still points to it.
-  await db.execute("DELETE FROM debt_history WHERE id = $1", [historyId]);
-  if (entry.month_debt_payment_id) {
-    await db.execute("DELETE FROM month_debt_payments WHERE id = $1", [entry.month_debt_payment_id]);
-  }
+  return runAction("Removed a debt history entry", async () => {
+    const db = await getDb();
+    const rows = await db.select("SELECT * FROM debt_history WHERE id = $1", [historyId]);
+    if (!rows.length) return;
+    const entry = rows[0];
+    await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [entry.previous_balance, entry.debt_id]);
+    // Delete history first — it holds the FK reference to month_debt_payments,
+    // so the month payment can't be deleted while this row still points to it.
+    await db.execute("DELETE FROM debt_history WHERE id = $1", [historyId]);
+    if (entry.month_debt_payment_id) {
+      await db.execute("DELETE FROM month_debt_payments WHERE id = $1", [entry.month_debt_payment_id]);
+    }
+  });
 }
 
 export async function deleteMonthDebtPayment(id) {
-  const db = await getDb();
-  const history = await db.select("SELECT * FROM debt_history WHERE month_debt_payment_id = $1", [id]);
-  if (history.length) {
-    const entry = history[0];
-    await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [entry.previous_balance, entry.debt_id]);
-    // Delete history before month_debt_payment — history holds the FK reference.
-    await db.execute("DELETE FROM debt_history WHERE id = $1", [entry.id]);
-  }
-  await db.execute("DELETE FROM month_debt_payments WHERE id = $1", [id]);
-}
-
-// ---------------------------------------------------------------------
-// Undo restores — re-insert deleted records with their ORIGINAL ids, from the
-// camelCase snapshots the UI already holds (loadFullState shapes). Composite
-// restores (month, debt) also re-create cascaded children.
-// ---------------------------------------------------------------------
-export async function restoreExpense(monthId, slot, e) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO expenses (id, month_id, slot, category, amount, tag, account_id, date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-    [e.id, monthId, slot, e.category || null, e.amount || 0, e.tag || null, e.accountId || null, e.date || null]
-  );
-}
-
-export async function restoreBillPayment(monthId, bp) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO bill_payments (id, month_id, bill_id, amount_paid, paid, account_id, due_date, slot) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-    [bp.id, monthId, bp.billId, bp.amountPaid || 0, bp.paid ? 1 : 0, bp.accountId || null, bp.dueDate || null, bp.slot || 1]
-  );
-}
-
-export async function restoreTransfer(monthId, t) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO transfers (id, month_id, from_account_id, to_account_id, from_goal_id, to_goal_id, amount, note) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-    [t.id, monthId, t.fromAccountId || null, t.toAccountId || null, t.fromGoalId || null, t.toGoalId || null, t.amount || 0, t.note || null]
-  );
-}
-
-export async function restoreGoalContribution(monthId, gc) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO goal_contributions (id, month_id, goal_id, amount, account_id, kind) VALUES ($1, $2, $3, $4, $5, $6)",
-    [gc.id, monthId, gc.goalId, gc.amount || 0, gc.accountId || null, gc.kind || "contribution"]
-  );
-}
-
-export async function restoreDebtPayment(monthId, dp) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO month_debt_payments (id, month_id, debt_id, amount, account_id, applied) VALUES ($1, $2, $3, $4, $5, $6)",
-    [dp.id, monthId, dp.debtId, dp.amount || 0, dp.accountId || null, dp.applied ? 1 : 0]
-  );
-}
-
-export async function restoreAddition(payBlockId, a) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO additions (id, pay_block_id, name, amount, account_id) VALUES ($1, $2, $3, $4, $5)",
-    [a.id, payBlockId, a.name || "", a.amount || 0, a.accountId || null]
-  );
-}
-
-// Re-creates a whole month from its loadFullState() snapshot: the month row,
-// both pay blocks, and every child record, all with their original ids.
-export async function restoreMonth(month) {
-  const db = await getDb();
-  await db.execute("INSERT INTO months (id, month_label, sequence) VALUES ($1, $2, $3)", [month.id, month.monthLabel, month.sequence]);
-  for (const [slot, pay] of [[1, month.pay1], [2, month.pay2]]) {
-    await db.execute(
-      "INSERT INTO pay_blocks (id, month_id, slot, income, income_account_id) VALUES ($1, $2, $3, $4, $5)",
-      [pay.payBlockId, month.id, slot, pay.income || 0, pay.incomeAccountId || null]
-    );
-    for (const a of pay.additions || []) await restoreAddition(pay.payBlockId, a);
-  }
-  for (const bp of month.billPayments || []) await restoreBillPayment(month.id, bp);
-  for (const e of month.expensesPay1 || []) await restoreExpense(month.id, 1, e);
-  for (const e of month.expensesPay2 || []) await restoreExpense(month.id, 2, e);
-  for (const gc of month.goalContributions || []) await restoreGoalContribution(month.id, gc);
-  for (const dp of month.debtPayments || []) await restoreDebtPayment(month.id, dp);
-  for (const t of month.transfers || []) await restoreTransfer(month.id, t);
-}
-
-export async function restoreBill(bill) {
-  const db = await getDb();
-  await db.execute(
-    `INSERT INTO bills (id, name, category, default_amount, default_slot, due_day, due_day2, payment_type, auto_add, add_to_slot1, add_to_slot2)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-    [bill.id, bill.name, bill.category || null, bill.defaultAmount || 0, bill.defaultSlot || 1, bill.dueDay || null, bill.dueDay2 || null, bill.paymentType || "manual", bill.autoAdd ? 1 : 0, bill.addToSlot1 ? 1 : 0, bill.addToSlot2 ? 1 : 0]
-  );
-}
-
-export async function restoreGoal(goal) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO goals (id, name, target_amount, starting_balance, sort_order) VALUES ($1, $2, $3, $4, $5)",
-    [goal.id, goal.name, goal.targetAmount || 0, goal.startingBalance || 0, goal.sortOrder || 0]
-  );
-}
-
-// historyRows are raw snake_case rows (getDebtHistory returns SELECT *).
-export async function restoreDebt(debt, historyRows = []) {
-  const db = await getDb();
-  // Debt snapshots are raw rows (getDebts returns SELECT *), so snake_case.
-  await db.execute("INSERT INTO debts (id, name, apr, balance, sort_order, spendable) VALUES ($1, $2, $3, $4, $5, $6)", [debt.id, debt.name, debt.apr || 0, debt.balance || 0, debt.sort_order || 0, debt.spendable ? 1 : 0]);
-  for (const h of historyRows) {
-    await db.execute(
-      `INSERT INTO debt_history (id, debt_id, month_label, previous_balance, amount_paid, interest, new_balance, created_at, month_debt_payment_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [h.id, h.debt_id, h.month_label, h.previous_balance, h.amount_paid, h.interest, h.new_balance, h.created_at, h.month_debt_payment_id || null]
-    );
-  }
-}
-
-// Re-inserts a deleted account and points the rows reassignAccountReferences()
-// moved (its returned map) back at it.
-export async function restoreAccount(account, affected) {
-  const db = await getDb();
-  await db.execute(
-    "INSERT INTO accounts (id, name, starting_balance, exclude_from_total, sort_order) VALUES ($1, $2, $3, $4, $5)",
-    [account.id, account.name, account.startingBalance || 0, account.excludeFromTotal ? 1 : 0, account.sortOrder || 0]
-  );
-  const put = async (table, col, ids) => {
-    for (const id of ids || []) await db.execute(`UPDATE ${table} SET ${col} = $1 WHERE id = $2`, [account.id, id]);
-  };
-  await put("pay_blocks", "income_account_id", affected?.payBlocks);
-  await put("additions", "account_id", affected?.additions);
-  await put("bill_payments", "account_id", affected?.billPayments);
-  await put("expenses", "account_id", affected?.expenses);
-  await put("goal_contributions", "account_id", affected?.goalContributions);
-  await put("month_debt_payments", "account_id", affected?.debtPayments);
-  await put("transfers", "from_account_id", affected?.transfersFrom);
-  await put("transfers", "to_account_id", affected?.transfersTo);
+  return runAction(null, async () => {
+    const db = await getDb();
+    const history = await db.select("SELECT * FROM debt_history WHERE month_debt_payment_id = $1", [id]);
+    if (history.length) {
+      const entry = history[0];
+      await db.execute("UPDATE debts SET balance = $1 WHERE id = $2", [entry.previous_balance, entry.debt_id]);
+      // Delete history before month_debt_payment — history holds the FK reference.
+      await db.execute("DELETE FROM debt_history WHERE id = $1", [entry.id]);
+    }
+    await db.execute("DELETE FROM month_debt_payments WHERE id = $1", [id]);
+  });
 }
 
 // ---------------------------------------------------------------------
@@ -1120,16 +1076,18 @@ export async function getTabActivity() {
 // the guide's demo profile before reseeding — never call on a real profile.
 // Order respects foreign keys: referencing rows before referenced ones.
 export async function wipeAllData() {
-  const db = await getDb();
-  const tables = [
-    "debt_history", "goal_contributions", "month_debt_payments", "transfers",
-    "additions", "bill_payments", "expenses", "pay_blocks", "months",
-    "category_budgets", "card_budgets", "bills", "goals", "debts", "accounts",
-    "dividends", "investment_values", "investment_accounts",
-    "category_group_budgets", "card_group_budgets", "debt_group_budgets",
-    "combined_budgets",
-  ];
-  for (const t of tables) await db.execute(`DELETE FROM ${t}`);
+  return runAction(null, async () => {
+    const db = await getDb();
+    const tables = [
+      "debt_history", "goal_contributions", "month_debt_payments", "transfers",
+      "additions", "bill_payments", "expenses", "pay_blocks", "months",
+      "category_budgets", "card_budgets", "bills", "goals", "debts", "accounts",
+      "dividends", "investment_values", "investment_accounts",
+      "category_group_budgets", "card_group_budgets", "debt_group_budgets",
+      "combined_budgets", "merchant_categories", "change_log",
+    ];
+    for (const t of tables) await db.execute(`DELETE FROM ${t}`);
+  });
 }
 
 export async function loadFullState() {

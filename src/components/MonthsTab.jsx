@@ -242,7 +242,6 @@ function MonthsTab({
               await undoableDelete({
                 label: `Month "${m.monthLabel}"`,
                 doDelete: () => db.deleteMonth(m.id),
-                doRestore: () => db.restoreMonth(m),
                 onChanged, toast,
               });
             }}
@@ -289,7 +288,6 @@ function PayBlock({ label, slot, pay, monthId, onPatch, forceOpen, billPayments,
     await undoableDelete({
       label: `Addition "${a?.name || "row"}"`,
       doDelete: () => db.deleteAddition(id),
-      doRestore: () => db.restoreAddition(pay.payBlockId, a),
       onChanged, toast,
     });
   };
@@ -526,7 +524,7 @@ function patchAddition(state, monthId, slot, addId, patch) {
 function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatch, onRemove, onCopyForward, onReorder, canReorder, isFirst, isLast, accounts, bills, goals, goalBalances, debts, existingTags, existingCategories, existingNotes, forceOpenPay1 }) {
   const { toast } = useToast();
   if (!computed) return null;
-  const { byAccount, totalIncome, totalAdditions, totalIncomePay1, totalIncomePay2, totalBills, totalBillsPay1, totalBillsPay2, totalExpensesPay1, totalExpensesPay2, totalGoals, totalDebtPayments, consolidatedCarryOut } = computed;
+  const { byAccount, totalIncome, totalAdditions, totalIncomePay1, totalIncomePay2, totalBills, totalBillsPay1, totalBillsPay2, totalExpensesPay1, totalExpensesPay2, totalGoals, totalDebtPayments, consolidatedCarryOut, consolidatedAfterBills } = computed;
   const deficit = consolidatedCarryOut < 0;
   const totalExpenses = totalExpensesPay1 + totalExpensesPay2;
   const outstandingBills = month.billPayments.reduce((s, bp) => s + (bp.paid ? 0 : Number(bp.amountPaid) || 0), 0);
@@ -557,7 +555,6 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
     await undoableDelete({
       label: `Bill "${bill?.name || "payment"}"`,
       doDelete: () => db.deleteBillPayment(id),
-      doRestore: () => db.restoreBillPayment(month.id, bp),
       onChanged, toast,
     });
   };
@@ -579,23 +576,25 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
       }
       const counts = { expense: 0, transfer: 0, debtPayment: 0, savings: 0 };
       const failed = [...parseSkipped];
-      for (const row of rows) {
-        const resolved = resolveActivityRow(row, { accounts, goals, debts });
-        if (!resolved.ok) {
-          failed.push({ reason: resolved.reason });
-          continue;
+      await db.runAction(`Imported activity into ${month.monthLabel}`, async () => {
+        for (const row of rows) {
+          const resolved = resolveActivityRow(row, { accounts, goals, debts });
+          if (!resolved.ok) {
+            failed.push({ reason: resolved.reason });
+            continue;
+          }
+          if (resolved.kind === "expense") {
+            await db.addExpense(month.id, resolved.payPeriod, resolved.payload);
+          } else if (resolved.kind === "transfer") {
+            await db.addTransfer(month.id, resolved.payload);
+          } else if (resolved.kind === "debtPayment") {
+            await db.addMonthDebtPayment(month.id, resolved.payload);
+          } else if (resolved.kind === "savings") {
+            await db.addGoalContribution(month.id, resolved.payload);
+          }
+          counts[resolved.kind]++;
         }
-        if (resolved.kind === "expense") {
-          await db.addExpense(month.id, resolved.payPeriod, resolved.payload);
-        } else if (resolved.kind === "transfer") {
-          await db.addTransfer(month.id, resolved.payload);
-        } else if (resolved.kind === "debtPayment") {
-          await db.addMonthDebtPayment(month.id, resolved.payload);
-        } else if (resolved.kind === "savings") {
-          await db.addGoalContribution(month.id, resolved.payload);
-        }
-        counts[resolved.kind]++;
-      }
+      });
       onChanged();
       const imported = counts.expense + counts.transfer + counts.debtPayment + counts.savings;
       const parts = [];
@@ -648,7 +647,6 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
     await undoableDelete({
       label: `Expense "${e?.category || "row"}"`,
       doDelete: () => db.deleteExpense(id),
-      doRestore: () => db.restoreExpense(month.id, slot, e),
       onChanged, toast,
     });
   };
@@ -673,7 +671,6 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
     await undoableDelete({
       label: `${gc?.kind === "interest" ? "Interest for" : "Contribution to"} "${goal?.name || "goal"}"`,
       doDelete: () => db.deleteGoalContribution(id),
-      doRestore: () => db.restoreGoalContribution(month.id, gc),
       onChanged, toast,
     });
   };
@@ -693,7 +690,6 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
     await undoableDelete({
       label: `Payment to "${debt?.name || "debt"}"`,
       doDelete: () => db.deleteMonthDebtPayment(id),
-      doRestore: () => db.restoreDebtPayment(month.id, dp),
       onChanged, toast,
     });
   };
@@ -774,7 +770,6 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
     await undoableDelete({
       label: "Transfer",
       doDelete: () => db.deleteTransfer(row.id),
-      doRestore: () => db.restoreTransfer(month.id, t),
       onChanged, toast,
     });
   };
@@ -851,8 +846,8 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
           <span className="stub-summary-chip">Exp {money(totalExpenses)}</span>
         </div>
         <div className="stub-balance">
-          <span className="stub-label">excl. unpaid bills</span>
-          <span className={`amount ${consolidatedCarryOut + outstandingBills < 0 ? "deficit" : "surplus"}`}>{money(consolidatedCarryOut + outstandingBills)}</span>
+          <span className="stub-label">after unpaid bills</span>
+          <span className={`amount ${consolidatedAfterBills < 0 ? "deficit" : "surplus"}`}>{money(consolidatedAfterBills)}</span>
         </div>
         <div className="stub-balance">
           <span className="stub-label">consolidated, carries to next month</span>
@@ -900,17 +895,13 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
           <Collapsible title="Per-account detail">
           <div className="per-account-row">
             {accounts.map((a) => {
-              const unpaid = (month.billPayments || []).reduce(
-                (s, bp) => s + (!bp.paid && bp.accountId === a.id ? Number(bp.amountPaid) || 0 : 0),
-                0
-              );
-              const exclUnpaid = byAccount[a.id].carryOut + unpaid;
+              const { unpaid, afterBills } = byAccount[a.id];
               return (
                 <div className="per-account-chip" key={a.id}>
                   <span>{a.name}{a.excludeFromTotal && <span className="excluded-tag">not in total</span>}</span>
                   <span className={byAccount[a.id].carryOut < 0 ? "deficit mono" : "surplus mono"}>{money(byAccount[a.id].carryOut)}</span>
                   {unpaid > 0 && (
-                    <span className={`small-label mono ${exclUnpaid < 0 ? "deficit" : "surplus"}`}>{money(exclUnpaid)} excl. unpaid bills</span>
+                    <span className={`small-label mono ${afterBills < 0 ? "deficit" : "surplus"}`}>{money(afterBills)} after unpaid bills</span>
                   )}
                   <span className="small-label">in {money(byAccount[a.id].carryIn)} → in/out {money(byAccount[a.id].inflow)} / {money(byAccount[a.id].outflow)}</span>
                 </div>
@@ -1128,8 +1119,8 @@ function MonthStub({ month, computed, index, isOpen, onToggle, onChanged, onPatc
               <span className={`mono ${deficit ? "deficit" : "surplus"}`}>{money(consolidatedCarryOut)}</span>
             </div>
             <div className="ledger-row totals-row">
-              <span>Ending balance if unpaid bills excluded</span>
-              <span className={`mono ${consolidatedCarryOut + outstandingBills < 0 ? "deficit" : "surplus"}`}>{money(consolidatedCarryOut + outstandingBills)}</span>
+              <span>Left once this month's unpaid bills are paid</span>
+              <span className={`mono ${consolidatedAfterBills < 0 ? "deficit" : "surplus"}`}>{money(consolidatedAfterBills)}</span>
             </div>
           </div>
           </Collapsible>
