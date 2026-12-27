@@ -20,7 +20,7 @@ export function activeProfileDb() {
   return PROFILE_SLOTS.includes(v) && getProfiles()[v] ? v : PROFILE_SLOTS[0];
 }
 
-// { "ledger.db": "JP", "profile2.db": "Britt", ... } — only claimed slots.
+// { "ledger.db": "Alex", "profile2.db": "Sam", ... } — only claimed slots.
 export function getProfiles() {
   try {
     const meta = JSON.parse(localStorage.getItem(META_KEY) || "{}");

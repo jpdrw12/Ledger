@@ -1887,7 +1887,7 @@ describe("bank statement import (BankImportTab)", () => {
   it("parseEqBankCardCsv keeps purchases, drops loads, and unwraps the doubled quoting", () => {
     const csv =
       'Date,Description,Amount\n' +
-      '20 Oct 2026,"""Load from *****0000""","""$50.00"""\n' +
+      '20 Oct 2026,"""Load from *****0000""","""$75.00"""\n' +
       '19 Oct 2026,"""BIG STORE #100, HALIFAX, NS""","""-$12.34"""\n';
     const { rows, skipped } = parseEqBankCardCsv(csv);
     expect(skipped).toEqual([]);
@@ -1910,7 +1910,7 @@ describe("bank statement import (BankImportTab)", () => {
     const categories = ["BIG STORE", "BIG STORE - Diapers", "JOE'S FAST FUEL - Gas", "CORNER CAFE"];
     expect(suggestCategory("BIG STORE #100, HALIFAX, NS", categories)).toBe("BIG STORE"); // prefers the plainer of two matching bases
     expect(suggestCategory("JOE'S FAST FUEL 200, HALIFAX, NS", categories)).toBe("JOE'S FAST FUEL - Gas");
-    expect(suggestCategory("CORNER CAFE #12, HALIFAX, NS", categories)).toBe("CORNER CAFE");
+    expect(suggestCategory("CORNER CAFE #40, HALIFAX, NS", categories)).toBe("CORNER CAFE");
     expect(suggestCategory("MUSIC.COM/BILL, TORONTO, ON", categories)).toBe("");
   });
 
